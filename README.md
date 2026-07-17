@@ -51,6 +51,27 @@ thresholds, forwarding trust, hop-by-hop headers, and metric encoding. Integrati
 request/response forwarding, health loss and recovery, overload shedding, streaming-body permit
 lifetimes, timeouts, connection failures, metrics, request IDs, and concurrent clients.
 
+## Stress and soak tests
+
+The ignored stress suite exercises thousands of concurrent requests, overload shedding, repeated
+256 KiB payload integrity, and health-state churn while a healthy backend remains available:
+
+```bash
+scripts/run_stress.sh quick
+scripts/run_stress.sh soak
+```
+
+The quick profile defaults to 5,000 requests per scenario. The soak profile defaults to 100,000
+requests per scenario for ten iterations. Override either dimension without editing the suite:
+
+```bash
+FERRUM_STRESS_REQUESTS=250000 FERRUM_STRESS_CONCURRENCY=512 \
+  FERRUM_STRESS_ITERATIONS=20 scripts/run_stress.sh soak
+```
+
+Stress tests run in release mode and serially at the test-case level so each scenario receives the
+requested machine resources; concurrency inside each scenario remains high.
+
 ## Benchmarking
 
 Build in release mode and use a fixed payload from local upstreams to avoid measuring network

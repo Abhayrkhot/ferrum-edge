@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     net::SocketAddr,
     sync::{
         Arc,
@@ -255,6 +256,18 @@ pub async fn serve(
     listener: TcpListener,
     admin_listener: TcpListener,
 ) -> ProxyResult<()> {
+    serve_with_shutdown(config, listener, admin_listener, shutdown_signal()).await
+}
+
+pub async fn serve_with_shutdown<F>(
+    config: Config,
+    listener: TcpListener,
+    admin_listener: TcpListener,
+    shutdown: F,
+) -> ProxyResult<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     config.validate()?;
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(Duration::from_millis(config.request_timeout_ms)));
@@ -309,7 +322,7 @@ pub async fn serve(
         .route("/_proxy/ready", axum::routing::get(admin_ready))
         .with_state(state);
     let shutdown_task = tokio::spawn(async move {
-        shutdown_signal().await;
+        shutdown.await;
         let _ = shutdown_tx.send(true);
     });
     let data_server = axum::serve(
