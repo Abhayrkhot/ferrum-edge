@@ -1,0 +1,19 @@
+listen = "0.0.0.0:8080"
+admin_listen = "127.0.0.1:9090"
+load_balancing = "round_robin" # or "least_connections"
+request_timeout_ms = 5000
+health_check_interval_ms = 2000
+health_check_path = "/health"
+passive_failure_threshold = 3
+circuit_breaker_cooldown_ms = 30000
+max_concurrent_requests = 10000
+# At an internet-facing trust boundary, replace client-supplied forwarding chains.
+trust_forwarded_headers = false
+
+[[backends]]
+url = "http://127.0.0.1:9001"
+weight = 2
+
+[[backends]]
+url = "http://127.0.0.1:9002"
+weight = 1
