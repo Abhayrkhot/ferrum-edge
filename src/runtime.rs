@@ -7,10 +7,10 @@
 //! snapshot adopts when the same pool, backend URL or route name appears in it again.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ use http::{
     HeaderValue,
     uri::{Authority, Scheme},
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::{
@@ -75,8 +75,27 @@ impl Clock {
     }
 }
 
+/// Returns a process-lifetime copy of `value`, shared by every caller that interns the same text.
+///
+/// Backend authorities are cloned into every upstream request (URI and Host header). Interned
+/// `'static` strings make those clones free, instead of a reference-count increment on bytes that
+/// every core shares. The set only grows with distinct backend addresses ever configured.
+fn intern(value: &str) -> &'static str {
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = INTERNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = set.get(value) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(value.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
 pub(crate) struct Backend {
-    pub url: Arc<str>,
+    pub url: &'static str,
     pub scheme: Scheme,
     pub authority: Authority,
     pub host_header: HeaderValue,
@@ -88,12 +107,12 @@ pub(crate) struct Backend {
 
 impl Backend {
     pub fn new(resolved: &ResolvedBackend) -> Self {
+        let authority = intern(resolved.authority.as_str());
         Self {
-            url: resolved.url.as_str().into(),
+            url: intern(&resolved.url),
             scheme: resolved.scheme.clone(),
-            authority: resolved.authority.clone(),
-            host_header: HeaderValue::from_str(resolved.authority.as_str())
-                .expect("a parsed authority is a valid header value"),
+            authority: Authority::from_static(authority),
+            host_header: HeaderValue::from_static(authority),
             health: HealthState::default(),
             breaker: Breaker::default(),
             active: AtomicUsize::new(0),
@@ -202,19 +221,25 @@ pub(crate) struct Snapshot {
     pub routes: Vec<Arc<Route>>,
     pub pools: Vec<Arc<Pool>>,
     pub global: GlobalSettings,
-    pub concurrency: Arc<Semaphore>,
+    /// Process-wide state reachable from the snapshot, so a request needs one reference count
+    /// (its snapshot) for everything it touches.
+    pub metrics: Arc<GlobalMetrics>,
+    pub clock: Clock,
+    pub tunnels: Arc<Tracker>,
+    pub hard_stop: watch::Receiver<bool>,
 }
 
 impl Snapshot {
-    pub fn route_for(
+    /// The first route that matches, in declaration order.
+    pub fn route_index(
         &self,
         host: Option<&str>,
         path: &str,
         headers: &http::HeaderMap,
-    ) -> Option<&Arc<Route>> {
+    ) -> Option<usize> {
         self.routes
             .iter()
-            .find(|route| route.matches(host, path, headers))
+            .position(|route| route.matches(host, path, headers))
     }
 
     fn pool(&self, name: &str) -> Option<&Arc<Pool>> {
@@ -333,7 +358,7 @@ impl Drop for TrackerToken {
 /// Everything the data plane, admin plane and reload path share.
 pub(crate) struct Shared {
     pub snapshot: ArcSwap<Snapshot>,
-    pub metrics: GlobalMetrics,
+    pub metrics: Arc<GlobalMetrics>,
     pub clock: Clock,
     pub draining: AtomicBool,
     pub fixed: FixedSettings,
@@ -360,23 +385,29 @@ impl Shared {
             .transpose()?
             .map(ArcSwap::new);
         let mut registry = Registry::default();
-        let (snapshot, fresh) = build_snapshot(&resolved, None, &mut registry, 1)?;
+        let context = Context {
+            metrics: Arc::default(),
+            clock: Clock::new(),
+            tunnels: Arc::default(),
+            hard_stop: watch::channel(false).0,
+        };
+        let (snapshot, fresh) = build_snapshot(&resolved, None, &mut registry, &context, 1)?;
         health::probe_fresh(&fresh).await;
         let shared = Arc::new(Self {
             snapshot: ArcSwap::from_pointee(snapshot),
-            metrics: GlobalMetrics::default(),
-            clock: Clock::new(),
+            metrics: context.metrics.clone(),
+            clock: context.clock,
             draining: AtomicBool::new(false),
             fixed,
             tls,
             config_path: Mutex::new(None),
             connections: Arc::default(),
-            tunnels: Arc::default(),
+            tunnels: context.tunnels.clone(),
             registry: Mutex::new(registry),
             reload_lock: tokio::sync::Mutex::new(()),
             health_stop: Mutex::new(None),
             shutdown: watch::channel(false).0,
-            hard_stop: watch::channel(false).0,
+            hard_stop: context.hard_stop,
             generation: AtomicU64::new(1),
         });
         shared.restart_health_checks();
@@ -393,6 +424,15 @@ impl Shared {
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.shutdown.subscribe()
+    }
+
+    fn context(&self) -> Context {
+        Context {
+            metrics: self.metrics.clone(),
+            clock: self.clock,
+            tunnels: self.tunnels.clone(),
+            hard_stop: self.hard_stop.clone(),
+        }
     }
 
     pub fn hard_stop_receiver(&self) -> watch::Receiver<bool> {
@@ -452,7 +492,14 @@ impl Shared {
         let generation = previous.generation + 1;
         let (snapshot, fresh) = {
             let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            build_snapshot(&resolved, Some(&previous), &mut registry, generation)?
+            let context = self.context();
+            build_snapshot(
+                &resolved,
+                Some(&previous),
+                &mut registry,
+                &context,
+                generation,
+            )?
         };
         health::probe_fresh(&fresh).await;
         if let (Some(current), Some(next)) = (&self.tls, tls) {
@@ -511,19 +558,38 @@ impl Shared {
 
 type Fresh = Vec<(Arc<Pool>, Arc<Backend>)>;
 
+/// Process-wide handles every snapshot carries.
+struct Context {
+    metrics: Arc<GlobalMetrics>,
+    clock: Clock,
+    tunnels: Arc<Tracker>,
+    hard_stop: watch::Sender<bool>,
+}
+
 fn build_snapshot(
     resolved: &Resolved,
     previous: Option<&Snapshot>,
     registry: &mut Registry,
+    context: &Context,
     generation: u64,
 ) -> ProxyResult<(Snapshot, Fresh)> {
     let mut pools = Vec::with_capacity(resolved.pools.len());
     let mut fresh = Vec::new();
     for spec in &resolved.pools {
         let old = previous.and_then(|snapshot| snapshot.pool(&spec.name));
+        let https = spec.settings.transport.tls.is_some()
+            || spec
+                .backends
+                .iter()
+                .any(|backend| backend.scheme == http::uri::Scheme::HTTPS);
         let client = match old {
-            Some(old) if old.settings.transport == spec.settings.transport => old.client.clone(),
-            _ => build_client(&spec.settings.transport)?,
+            Some(old)
+                if old.settings.transport == spec.settings.transport
+                    && matches!(old.client, UpstreamClient::Https(_)) == https =>
+            {
+                old.client.clone()
+            }
+            _ => build_client(&spec.settings.transport, https)?,
         };
         let state = registry
             .pool_states
@@ -537,7 +603,7 @@ fn build_snapshot(
             let existing = old.and_then(|pool| {
                 pool.members
                     .iter()
-                    .find(|member| *member.backend.url == *backend.url)
+                    .find(|member| member.backend.url == backend.url)
             });
             let backend_state = match existing {
                 Some(member) => member.backend.clone(),
@@ -611,21 +677,16 @@ fn build_snapshot(
         .route_metrics
         .retain(|name, _| resolved.routes.iter().any(|route| route.name == *name));
 
-    let concurrency = match previous {
-        Some(old)
-            if old.global.max_concurrent_requests == resolved.global.max_concurrent_requests =>
-        {
-            old.concurrency.clone()
-        }
-        _ => Arc::new(Semaphore::new(resolved.global.max_concurrent_requests)),
-    };
     Ok((
         Snapshot {
             generation,
             routes,
             pools,
             global: resolved.global.clone(),
-            concurrency,
+            metrics: context.metrics.clone(),
+            clock: context.clock,
+            tunnels: context.tunnels.clone(),
+            hard_stop: context.hard_stop.subscribe(),
         },
         fresh,
     ))
@@ -675,6 +736,23 @@ mod tests {
         }
     }
 
+    fn test_context() -> Context {
+        Context {
+            metrics: Arc::default(),
+            clock: Clock::new(),
+            tunnels: Arc::default(),
+            hard_stop: watch::channel(false).0,
+        }
+    }
+
+    #[test]
+    fn interning_returns_one_copy_per_distinct_string() {
+        let a = intern("http://interned.example:1");
+        let b = intern(&String::from("http://interned.example:1"));
+        assert!(std::ptr::eq(a, b));
+        assert_ne!(intern("http://other.example:1"), a);
+    }
+
     fn config(text: &str) -> Resolved {
         Config::from_toml_str(text).unwrap().resolve().unwrap()
     }
@@ -685,7 +763,8 @@ mod tests {
             "listen = 'x'\n[[pools]]\nname = 'p'\nbackends = [{ url = 'http://a:1' }, { url = 'http://b:1' }]\n",
         );
         let mut registry = Registry::default();
-        let (one, fresh) = build_snapshot(&first, None, &mut registry, 1).unwrap();
+        let context = test_context();
+        let (one, fresh) = build_snapshot(&first, None, &mut registry, &context, 1).unwrap();
         assert_eq!(fresh.len(), 2);
         let a = one.pools[0].members[0].backend.clone();
         a.active.store(7, Ordering::Relaxed);
@@ -694,7 +773,7 @@ mod tests {
         let second = config(
             "listen = 'x'\n[[pools]]\nname = 'p'\nload_balancing = 'least_connections'\nbackends = [{ url = 'HTTP://A:1/', weight = 5 }, { url = 'http://c:1' }]\n",
         );
-        let (two, fresh) = build_snapshot(&second, Some(&one), &mut registry, 2).unwrap();
+        let (two, fresh) = build_snapshot(&second, Some(&one), &mut registry, &context, 2).unwrap();
         let members = &two.pools[0].members;
         assert!(
             Arc::ptr_eq(&members[0].backend, &a),
@@ -703,10 +782,10 @@ mod tests {
         assert_eq!(members[0].weight, 5, "weights come from the new config");
         assert_eq!(members[0].backend.active.load(Ordering::Relaxed), 7);
         assert_eq!(fresh.len(), 1);
-        assert_eq!(&*fresh[0].1.url, "http://c:1");
+        assert_eq!(fresh[0].1.url, "http://c:1");
         assert!(Arc::ptr_eq(&one.pools[0].state, &two.pools[0].state));
         assert_eq!(two.pools[0].state.next.load(Ordering::Relaxed), 42);
-        assert!(Arc::ptr_eq(&one.concurrency, &two.concurrency));
+        assert!(Arc::ptr_eq(&one.metrics, &two.metrics));
     }
 
     #[tokio::test]
@@ -714,8 +793,14 @@ mod tests {
         let resolved = config(
             "listen = 'x'\n[[pools]]\nname = 'a'\nbackends = [{ url = 'http://s:1' }]\n[[pools]]\nname = 'b'\nbackends = [{ url = 'http://s:1' }]\n[[routes]]\npool = 'a'\n",
         );
-        let (snapshot, fresh) =
-            build_snapshot(&resolved, None, &mut Registry::default(), 1).unwrap();
+        let (snapshot, fresh) = build_snapshot(
+            &resolved,
+            None,
+            &mut Registry::default(),
+            &test_context(),
+            1,
+        )
+        .unwrap();
         assert_eq!(fresh.len(), 2);
         assert!(!Arc::ptr_eq(
             &snapshot.pools[0].members[0].backend,

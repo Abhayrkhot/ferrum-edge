@@ -323,15 +323,20 @@ async fn serve_connection<I>(
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let info = Arc::new(ConnInfo { peer, tls });
+    let info = Arc::new(ConnInfo::new(peer, tls));
     let service_shared = shared.clone();
     let service = service_fn(move |req: hyper::Request<Incoming>| {
-        let shared = service_shared.clone();
+        // Data-plane requests carry only their snapshot; admin requests need the whole state.
+        let (snapshot, admin_shared) = match plane {
+            Plane::Data => (Some(service_shared.snapshot.load_full()), None),
+            Plane::Admin => (None, Some(service_shared.clone())),
+        };
         let info = info.clone();
         async move {
-            Ok::<_, Infallible>(match plane {
-                Plane::Data => proxy::handle(shared, info, req).await,
-                Plane::Admin => admin::handle(shared, req).await,
+            Ok::<_, Infallible>(match (snapshot, admin_shared) {
+                (Some(snapshot), _) => proxy::handle(snapshot, info, req).await,
+                (_, Some(shared)) => admin::handle(shared, req).await,
+                (None, None) => unreachable!("every plane provides one of the two"),
             })
         }
     });

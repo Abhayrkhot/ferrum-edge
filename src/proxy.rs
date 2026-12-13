@@ -2,8 +2,12 @@
 //!
 //! For each request: global admission, route match, rate limit, pool admission, then up to
 //! `retry.attempts` upstream attempts on distinct backends. The response body is streamed back
-//! wrapped in an [`Exchange`], which holds the request's permits and in-flight counts until the
+//! wrapped in an [`Exchange`], which holds the request's admission and in-flight counts until the
 //! last byte is sent (or the client goes away) and then records metrics and the access log.
+//!
+//! A request holds exactly one reference-counted handle, its [`Snapshot`]; routes, pools and
+//! backends are borrowed from it. Cloning per-request `Arc`s of shared objects would make every
+//! core increment the same reference counts, which showed up as the largest cost in profiles.
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -15,84 +19,95 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
     header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE},
-    uri::PathAndQuery,
+    uri::{self, PathAndQuery},
 };
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, upgrade::OnUpgrade};
 use smallvec::SmallVec;
 use tokio::{sync::OwnedSemaphorePermit, time};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::{
+    accesslog,
     body::{BodyObserver, BoxError, GuardedBody, ProxyBody, empty, full},
-    breaker::Ticket,
+    breaker::{Breaker, Ticket},
     config::{BreakerSettings, RetryOn, UpstreamProtocol},
     headers::{self, X_REQUEST_ID},
     limits::Shed,
     metrics::{Outcome, Reject, RetryReason},
     ratelimit::Decision,
     retry,
-    runtime::{Backend, Route, Shared},
+    runtime::{Backend, Pool, Snapshot},
     trace::{TRACEPARENT, TraceContext},
     upgrade,
 };
 
-/// Facts about the downstream connection a request arrived on.
+/// Facts about the downstream connection a request arrived on, computed once per connection.
 pub(crate) struct ConnInfo {
     pub peer: SocketAddr,
     pub tls: bool,
+    /// The peer address as a header value, for `X-Forwarded-For`.
+    pub peer_ip: HeaderValue,
+}
+
+impl ConnInfo {
+    pub fn new(peer: SocketAddr, tls: bool) -> Self {
+        Self {
+            peer,
+            tls,
+            peer_ip: HeaderValue::from_str(&peer.ip().to_string())
+                .expect("an IP address is a valid header value"),
+        }
+    }
 }
 
 /// Status logged when the client disconnects before a response is produced (nginx's 499).
 const CLIENT_CLOSED: u16 = 499;
 
 pub(crate) async fn handle(
-    shared: Arc<Shared>,
+    snapshot: Arc<Snapshot>,
     conn: Arc<ConnInfo>,
     mut req: Request<Incoming>,
 ) -> Response<ProxyBody> {
-    let snapshot = shared.snapshot.load_full();
-    let mut ex = Exchange::new(shared.clone(), &conn, &req, snapshot.global.access_log);
+    let mut ex = Exchange::new(snapshot, &conn, &req);
+    let snap = &*ex.snapshot;
+    let metrics = &*snap.metrics;
 
-    let Ok(permit) = snapshot.concurrency.clone().try_acquire_owned() else {
-        shared.metrics.reject(Reject::GlobalOverload);
+    if !metrics.try_admit(snap.global.max_concurrent_requests) {
+        metrics.reject(Reject::GlobalOverload);
         return ex.local(
             StatusCode::SERVICE_UNAVAILABLE,
             "proxy overloaded\n",
             Some(1),
         );
-    };
-    ex.global_permit = Some(permit);
+    }
+    ex.admitted = true;
 
-    let route = {
-        let host = request_host(&req);
-        snapshot
-            .route_for(host, req.uri().path(), req.headers())
-            .cloned()
-    };
-    let Some(route) = route else {
-        shared.metrics.reject(Reject::NoRoute);
+    let route_index = snap.route_index(request_host(&req), req.uri().path(), req.headers());
+    let Some(route_index) = route_index else {
+        metrics.reject(Reject::NoRoute);
         return ex.local(StatusCode::NOT_FOUND, "no route\n", None);
     };
-    ex.route = Some(route.clone());
+    ex.route = Some(route_index);
+    let route = &*snap.routes[route_index];
+    let pool: &Pool = &route.pool;
 
     if let Some(limiter) = &route.rate_limit {
         let client = headers::client_ip(
             req.headers(),
             conn.peer.ip(),
-            snapshot.global.trust_forwarded_headers,
+            snap.global.trust_forwarded_headers,
         );
-        match limiter.check(req.headers(), client, shared.clock.now_ns()) {
+        match limiter.check(req.headers(), client, snap.clock.now_ns()) {
             Decision::Allow => {}
             Decision::AllowUntracked => {
-                shared
-                    .metrics
+                metrics
                     .rate_limit_table_full
                     .fetch_add(1, Ordering::Relaxed);
             }
             Decision::Deny(wait) => {
-                shared.metrics.reject(Reject::RateLimited);
+                metrics.reject(Reject::RateLimited);
                 let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
                 return ex.local(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -103,7 +118,6 @@ pub(crate) async fn handle(
         }
     }
 
-    let pool = route.pool.clone();
     if let Some(limiter) = &pool.limiter {
         match limiter.acquire().await {
             Ok(permit) => ex.pool_permit = Some(permit),
@@ -115,7 +129,7 @@ pub(crate) async fn handle(
                     }
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
-                shared.metrics.reject(reason);
+                metrics.reject(reason);
                 return ex.local(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "upstream pool saturated\n",
@@ -125,37 +139,46 @@ pub(crate) async fn handle(
         }
     }
 
-    let upgrade = (req.version() == Version::HTTP_11 && headers::wants_upgrade(req.headers()))
-        .then(|| {
-            let protocol = req.headers().get(UPGRADE).cloned();
-            (hyper::upgrade::on(&mut req), protocol)
-        });
-    if upgrade.is_some() && pool.settings.transport.protocol == UpstreamProtocol::Http2 {
+    let settings = &pool.settings;
+    let upgrade_protocol = (req.version() == Version::HTTP_11
+        && headers::wants_upgrade(req.headers()))
+    .then(|| req.headers().get(UPGRADE).cloned())
+    .flatten();
+    if upgrade_protocol.is_some() && settings.transport.protocol == UpstreamProtocol::Http2 {
         return ex.local(
             StatusCode::NOT_IMPLEMENTED,
             "protocol upgrades need an HTTP/1.1 upstream pool\n",
             None,
         );
     }
+    let mut downstream_upgrade = upgrade_protocol
+        .is_some()
+        .then(|| hyper::upgrade::on(&mut req));
 
     let (mut parts, body) = req.into_parts();
-    let path_and_query = {
-        let original = parts
+    let path_and_query = match &route.rewrite {
+        None => parts
             .uri
             .path_and_query()
-            .map(PathAndQuery::as_str)
-            .unwrap_or("/");
-        match route.rewrite(original).parse::<PathAndQuery>() {
-            Ok(rewritten) => rewritten,
-            Err(_) => {
-                shared.metrics.reject(Reject::BadRequest);
-                return ex.local(StatusCode::BAD_REQUEST, "invalid request target\n", None);
+            .cloned()
+            .unwrap_or_else(|| PathAndQuery::from_static("/")),
+        Some(_) => {
+            let original = parts
+                .uri
+                .path_and_query()
+                .map(PathAndQuery::as_str)
+                .unwrap_or("/");
+            match route.rewrite(original).parse::<PathAndQuery>() {
+                Ok(rewritten) => rewritten,
+                Err(_) => {
+                    metrics.reject(Reject::BadRequest);
+                    return ex.local(StatusCode::BAD_REQUEST, "invalid request target\n", None);
+                }
             }
         }
     };
 
-    let settings = &pool.settings;
-    let trust = snapshot.global.trust_forwarded_headers;
+    let trust = snap.global.trust_forwarded_headers;
     let original_host = parts.headers.get(HOST).cloned().or_else(|| {
         parts
             .uri
@@ -166,19 +189,17 @@ pub(crate) async fn handle(
         &mut parts.headers,
         settings.transport.protocol == UpstreamProtocol::Http2,
     );
-    headers::set_forwarded_for(&mut parts.headers, &conn.peer.ip().to_string(), trust);
+    headers::set_forwarded_for(&mut parts.headers, &conn.peer_ip, trust);
     headers::set_forwarded_proto_host(&mut parts.headers, conn.tls, original_host.as_ref(), trust);
     parts
         .headers
         .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
     parts.headers.insert(TRACEPARENT, ex.trace.header_value());
-    if let Some((_, protocol)) = &upgrade {
+    if let Some(protocol) = &upgrade_protocol {
         parts
             .headers
             .insert(CONNECTION, HeaderValue::from_static("upgrade"));
-        if let Some(protocol) = protocol {
-            parts.headers.insert(UPGRADE, protocol.clone());
-        }
+        parts.headers.insert(UPGRADE, protocol.clone());
     }
     match (&original_host, route.preserve_host) {
         (Some(host), true) => {
@@ -194,7 +215,7 @@ pub(crate) async fn handle(
     };
     let timeout = route.timeout.unwrap_or(settings.request_timeout);
 
-    let mut max_attempts = if upgrade.is_some() {
+    let mut max_attempts = if downstream_upgrade.is_some() {
         1
     } else {
         settings.retry.attempts
@@ -208,7 +229,7 @@ pub(crate) async fn handle(
         match time::timeout(timeout, body.collect()).await {
             Ok(Ok(collected)) => Outbound::Buffered(collected.to_bytes()),
             Ok(Err(_)) => {
-                shared.metrics.reject(Reject::BadRequest);
+                metrics.reject(Reject::BadRequest);
                 return ex.local(
                     StatusCode::BAD_REQUEST,
                     "failed to read request body\n",
@@ -231,7 +252,6 @@ pub(crate) async fn handle(
     let idempotent = retry::is_idempotent(&parts.method);
     let mut tried: SmallVec<[usize; 4]> = SmallVec::new();
     let mut failure: Option<(StatusCode, &'static str)> = None;
-    let mut upgrade = upgrade.map(|(on_upgrade, _)| on_upgrade);
 
     for attempt in 0..max_attempts {
         if attempt > 0 {
@@ -240,13 +260,13 @@ pub(crate) async fn handle(
                 time::sleep(delay).await;
             }
         }
-        let Some(selection) = pool.select(&tried, shared.clock.now_ms()) else {
+        let Some(selection) = pool.select(&tried, snap.clock.now_ms()) else {
             if attempt == 0 {
                 pool.state
                     .metrics
                     .no_healthy_backend
                     .fetch_add(1, Ordering::Relaxed);
-                shared.metrics.reject(Reject::NoHealthyBackend);
+                metrics.reject(Reject::NoHealthyBackend);
                 return ex.local(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "no healthy upstream\n",
@@ -255,21 +275,23 @@ pub(crate) async fn handle(
             }
             break;
         };
-        tried.push(selection.index);
-        let backend = pool.members[selection.index].backend.clone();
-        let mut ticket = TicketGuard {
-            backend: backend.clone(),
+        let member = selection.index;
+        tried.push(member);
+        let backend: &Backend = &pool.members[member].backend;
+        let ticket = TicketGuard {
+            breaker: &backend.breaker,
             ticket: Some(selection.ticket),
         };
-        let active = ActiveGuard::new(backend.clone());
-        ex.upstream = Some(backend.clone());
+        backend.active.fetch_add(1, Ordering::Relaxed);
+        ex.active = Some(member);
+        ex.upstream = Some(member);
         ex.attempts = attempt + 1;
 
         let last = attempt + 1 == max_attempts;
         let request = build_attempt(
             &mut parts.headers,
             &parts.method,
-            &backend,
+            backend,
             &path_and_query,
             version,
             route.preserve_host,
@@ -281,7 +303,7 @@ pub(crate) async fn handle(
         let elapsed = sent.elapsed();
         backend.metrics.response_time.observe(elapsed);
         ex.upstream_time = Some(elapsed);
-        let now_ms = shared.clock.now_ms();
+        let now_ms = snap.clock.now_ms();
 
         let (retry_on, reason) = match result {
             Ok(Ok(response)) => {
@@ -289,21 +311,22 @@ pub(crate) async fn handle(
                 if !status.is_server_error() {
                     backend.metrics.record(Outcome::Success);
                     ticket.success(&settings.breaker);
-                    return forward(ex, response, active, upgrade.take());
+                    return forward(ex, response, downstream_upgrade.take());
                 }
                 backend.metrics.record(Outcome::Http5xx);
                 ticket.failure(&settings.breaker, now_ms);
-                let gateway = matches!(status.as_u16(), 502..=504);
                 let retry = !last
-                    && gateway
+                    && matches!(status.as_u16(), 502..=504)
                     && idempotent
                     && settings.retry.on.contains(RetryOn::GatewayError)
                     && outbound.replayable()
-                    && withdraw(&pool, now_ms, RetryReason::GatewayError);
+                    && withdraw(pool, now_ms, RetryReason::GatewayError);
                 if !retry {
-                    return forward(ex, response, active, upgrade.take());
+                    return forward(ex, response, downstream_upgrade.take());
                 }
                 failure = Some((status, "upstream unavailable\n"));
+                backend.active.fetch_sub(1, Ordering::Relaxed);
+                ex.active = None;
                 continue;
             }
             Ok(Err(error)) => {
@@ -314,7 +337,7 @@ pub(crate) async fn handle(
                     Outcome::Reset
                 });
                 ticket.failure(&settings.breaker, now_ms);
-                warn!(upstream = %backend.url, attempt = attempt + 1, error = %error_chain(&error), "upstream request failed");
+                warn!(upstream = backend.url, attempt = attempt + 1, error = %error_chain(&error), "upstream request failed");
                 if connect {
                     failure = Some((StatusCode::BAD_GATEWAY, "upstream connect failed\n"));
                     (RetryOn::ConnectFailure, RetryReason::ConnectFailure)
@@ -326,17 +349,24 @@ pub(crate) async fn handle(
             Err(_) => {
                 backend.metrics.record(Outcome::Timeout);
                 ticket.failure(&settings.breaker, now_ms);
-                warn!(upstream = %backend.url, attempt = attempt + 1, timeout_ms = timeout.as_millis() as u64, "upstream request timed out");
+                warn!(
+                    upstream = backend.url,
+                    attempt = attempt + 1,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "upstream request timed out"
+                );
                 failure = Some((StatusCode::GATEWAY_TIMEOUT, "upstream timeout\n"));
                 (RetryOn::Timeout, RetryReason::Timeout)
             }
         };
+        backend.active.fetch_sub(1, Ordering::Relaxed);
+        ex.active = None;
         let safe = retry_on == RetryOn::ConnectFailure || idempotent;
         let retry = !last
             && safe
             && settings.retry.on.contains(retry_on)
             && outbound.replayable()
-            && withdraw(&pool, now_ms, reason);
+            && withdraw(pool, now_ms, reason);
         if !retry {
             break;
         }
@@ -348,7 +378,7 @@ pub(crate) async fn handle(
 }
 
 /// Takes a retry from the pool's budget, counting the outcome either way.
-fn withdraw(pool: &crate::runtime::Pool, now_ms: u64, reason: RetryReason) -> bool {
+fn withdraw(pool: &Pool, now_ms: u64, reason: RetryReason) -> bool {
     if pool
         .state
         .retry_budget
@@ -376,16 +406,15 @@ fn build_attempt(
     body: ProxyBody,
     last: bool,
 ) -> Request<ProxyBody> {
-    let uri = Uri::builder()
-        .scheme(backend.scheme.clone())
-        .authority(backend.authority.clone())
-        .path_and_query(path_and_query.clone())
-        .build()
-        .expect("scheme, authority and path were validated");
+    let mut uri = uri::Parts::default();
+    uri.scheme = Some(backend.scheme.clone());
+    uri.authority = Some(backend.authority.clone());
+    uri.path_and_query = Some(path_and_query.clone());
     let mut request = Request::new(body);
     *request.method_mut() = method.clone();
-    *request.uri_mut() = uri;
+    *request.uri_mut() = Uri::from_parts(uri).expect("scheme, authority and path were validated");
     *request.version_mut() = version;
+    // The last possible attempt takes the headers; earlier ones keep them for a retry.
     *request.headers_mut() = if last {
         std::mem::take(headers)
     } else {
@@ -402,7 +431,6 @@ fn build_attempt(
 fn forward(
     mut ex: Exchange,
     mut response: Response<Incoming>,
-    active: ActiveGuard,
     downstream_upgrade: Option<OnUpgrade>,
 ) -> Response<ProxyBody> {
     ex.status = response.status().as_u16();
@@ -424,7 +452,14 @@ fn forward(
         parts
             .headers
             .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
-        upgrade::spawn_tunnel(ex.shared.clone(), downstream, upstream, active);
+        // The tunnel inherits the backend's in-flight count; the exchange stops tracking it.
+        if let (Some(route), Some(member)) = (ex.route, ex.active.take()) {
+            upgrade::spawn_tunnel(
+                upgrade::ActiveSlot::new(ex.snapshot.clone(), route, member),
+                downstream,
+                upstream,
+            );
+        }
         return Response::from_parts(parts, GuardedBody::new(empty(), ex).boxed_unsync());
     }
     let (mut parts, body) = response.into_parts();
@@ -432,7 +467,6 @@ fn forward(
     parts
         .headers
         .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
-    ex.active = Some(active);
     let body = body.map_err(BoxError::from);
     Response::from_parts(parts, GuardedBody::new(body, ex).boxed_unsync())
 }
@@ -496,52 +530,36 @@ impl Outbound {
 
 /// Resolves a breaker admission exactly once; if the request is abandoned first, a half-open
 /// probe slot is returned instead of leaking.
-struct TicketGuard {
-    backend: Arc<Backend>,
+struct TicketGuard<'a> {
+    breaker: &'a Breaker,
     ticket: Option<Ticket>,
 }
 
-impl TicketGuard {
-    fn success(&mut self, settings: &BreakerSettings) {
+impl TicketGuard<'_> {
+    fn success(mut self, settings: &BreakerSettings) {
         if let Some(ticket) = self.ticket.take() {
-            self.backend.breaker.on_success(ticket, settings);
+            self.breaker.on_success(ticket, settings);
         }
     }
 
-    fn failure(&mut self, settings: &BreakerSettings, now_ms: u64) {
+    fn failure(mut self, settings: &BreakerSettings, now_ms: u64) {
         if let Some(ticket) = self.ticket.take() {
-            self.backend.breaker.on_failure(ticket, settings, now_ms);
+            self.breaker.on_failure(ticket, settings, now_ms);
         }
     }
 }
 
-impl Drop for TicketGuard {
+impl Drop for TicketGuard<'_> {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
-            self.backend.breaker.release(ticket);
+            self.breaker.release(ticket);
         }
-    }
-}
-
-/// Counts a request against its backend for least-connections until dropped.
-pub(crate) struct ActiveGuard(Arc<Backend>);
-
-impl ActiveGuard {
-    fn new(backend: Arc<Backend>) -> Self {
-        backend.active.fetch_add(1, Ordering::Relaxed);
-        Self(backend)
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// Everything known about one request, held until its response body completes.
 struct Exchange {
-    shared: Arc<Shared>,
+    snapshot: Arc<Snapshot>,
     started: Instant,
     method: Method,
     /// Path without the query string; only captured when access logging is on.
@@ -549,56 +567,49 @@ struct Exchange {
     client: IpAddr,
     request_id: HeaderValue,
     trace: TraceContext,
-    route: Option<Arc<Route>>,
-    upstream: Option<Arc<Backend>>,
+    admitted: bool,
+    route: Option<usize>,
+    /// Pool member that served (or last attempted) the request.
+    upstream: Option<usize>,
+    /// Pool member whose in-flight count this exchange holds.
+    active: Option<usize>,
     attempts: u32,
     upstream_time: Option<Duration>,
     status: u16,
     bytes: u64,
     error: Option<&'static str>,
-    access_log: bool,
-    global_permit: Option<OwnedSemaphorePermit>,
     pool_permit: Option<OwnedSemaphorePermit>,
-    active: Option<ActiveGuard>,
 }
 
 impl Exchange {
-    fn new(
-        shared: Arc<Shared>,
-        conn: &ConnInfo,
-        req: &Request<Incoming>,
-        access_log: bool,
-    ) -> Self {
-        shared.metrics.requests.fetch_add(1, Ordering::Relaxed);
-        shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
+    fn new(snapshot: Arc<Snapshot>, conn: &ConnInfo, req: &Request<Incoming>) -> Self {
+        snapshot.metrics.requests.inc(0);
         let trace = TraceContext::from_headers(req.headers());
         let request_id = req
             .headers()
             .get(&X_REQUEST_ID)
             .filter(|value| headers::valid_request_id(value))
             .cloned()
-            .unwrap_or_else(|| {
-                HeaderValue::from_str(&trace.trace_id_hex()).expect("hex is a valid header value")
-            });
+            .unwrap_or_else(|| trace.request_id());
+        let access_log = snapshot.global.access_log;
         Self {
-            shared,
+            snapshot,
             started: Instant::now(),
             method: req.method().clone(),
             path: access_log.then(|| req.uri().path().into()),
             client: conn.peer.ip(),
             request_id,
             trace,
+            admitted: false,
             route: None,
             upstream: None,
+            active: None,
             attempts: 0,
             upstream_time: None,
             status: CLIENT_CLOSED,
             bytes: 0,
             error: None,
-            access_log,
-            global_permit: None,
             pool_permit: None,
-            active: None,
         }
     }
 
@@ -636,32 +647,43 @@ impl BodyObserver for Exchange {
 impl Drop for Exchange {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
-        self.shared.metrics.inflight.fetch_sub(1, Ordering::Relaxed);
-        if let Some(route) = &self.route {
+        let snap = &*self.snapshot;
+        if self.admitted {
+            snap.metrics.release();
+        }
+        let route = self.route.map(|index| &*snap.routes[index]);
+        if let Some(route) = route {
+            if let Some(member) = self.active {
+                route.pool.members[member]
+                    .backend
+                    .active
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
             route.metrics.responses.record(self.status);
             route.metrics.duration.observe(elapsed);
         }
-        if !self.access_log {
+        if !snap.global.access_log {
             return;
         }
-        info!(
-            target: "ferrum::access",
-            request_id = %String::from_utf8_lossy(self.request_id.as_bytes()),
-            trace_id = %self.trace.trace_id_hex(),
-            span_id = %self.trace.span_id_hex(),
-            client = %self.client,
-            method = %self.method,
-            path = self.path.as_deref().unwrap_or(""),
-            route = self.route.as_ref().map_or("-", |route| &route.name),
-            upstream = self.upstream.as_ref().map_or("-", |backend| &backend.url),
-            status = self.status,
-            attempts = self.attempts,
-            duration_ms = elapsed.as_secs_f64() * 1e3,
-            upstream_ms = self.upstream_time.map(|t| t.as_secs_f64() * 1e3),
-            bytes = self.bytes,
-            error = self.error,
-            "request"
-        );
+        let upstream = route
+            .zip(self.upstream)
+            .map(|(route, member)| route.pool.members[member].backend.url);
+        accesslog::record(&accesslog::Entry {
+            request_id: self.request_id.as_bytes(),
+            trace_id: self.trace.trace_id,
+            span_id: self.trace.span_id,
+            client: self.client,
+            method: self.method.as_str(),
+            path: self.path.as_deref().unwrap_or(""),
+            route: route.map_or("-", |route| &route.name),
+            upstream: upstream.unwrap_or("-"),
+            status: self.status,
+            attempts: self.attempts,
+            duration: elapsed,
+            upstream_time: self.upstream_time,
+            bytes: self.bytes,
+            error: self.error,
+        });
     }
 }
 

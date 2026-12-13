@@ -75,7 +75,7 @@ fn status(shared: &Shared) -> serde_json::Value {
                 .map(|member| {
                     let backend = &member.backend;
                     json!({
-                        "url": &*backend.url,
+                        "url": backend.url,
                         "weight": member.weight,
                         "healthy": backend.health.is_up(),
                         "available": backend.is_available(now_ms, &pool.settings),
@@ -157,11 +157,7 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         "counter",
         "Requests received on the data plane.",
     );
-    let _ = writeln!(
-        out,
-        "ferrum_requests_total {}",
-        m.requests.load(Ordering::Relaxed)
-    );
+    let _ = writeln!(out, "ferrum_requests_total {}", m.requests.get(0));
     family(
         &mut out,
         "ferrum_inflight_requests",
@@ -179,10 +175,14 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         "gauge",
         "Free slots under max_concurrent_requests.",
     );
+    let inflight = usize::try_from(m.inflight.load(Ordering::Relaxed)).unwrap_or(0);
     let _ = writeln!(
         out,
         "ferrum_available_capacity {}",
-        snapshot.concurrency.available_permits()
+        snapshot
+            .global
+            .max_concurrent_requests
+            .saturating_sub(inflight)
     );
     family(
         &mut out,
@@ -194,7 +194,7 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         let _ = writeln!(
             out,
             "ferrum_rejected_total{{reason=\"{name}\"}} {}",
-            m.rejected[reason as usize].load(Ordering::Relaxed)
+            m.rejected.get(reason as usize)
         );
     }
     family(
@@ -251,6 +251,17 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         out,
         "ferrum_upgrades_active {}",
         m.upgrades_active.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_access_log_dropped_total",
+        "counter",
+        "Access-log lines dropped because the writer could not keep up.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_access_log_dropped_total {}",
+        crate::accesslog::DROPPED.load(Ordering::Relaxed)
     );
     family(
         &mut out,
@@ -401,7 +412,7 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
                         out,
                         "{metric}{{pool=\"{}\",backend=\"{}\"}} {}",
                         escape_label(&pool.name),
-                        escape_label(&member.backend.url),
+                        escape_label(member.backend.url),
                         get(pool, member)
                     );
                 }
@@ -450,8 +461,8 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
                     out,
                     "ferrum_backend_requests_total{{pool=\"{}\",backend=\"{}\",outcome=\"{label}\"}} {}",
                     escape_label(&pool.name),
-                    escape_label(&member.backend.url),
-                    member.backend.metrics.outcomes[outcome as usize].load(Ordering::Relaxed)
+                    escape_label(member.backend.url),
+                    member.backend.metrics.outcome(outcome)
                 );
             }
         }
@@ -467,7 +478,7 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
             let labels = format!(
                 "pool=\"{}\",backend=\"{}\"",
                 escape_label(&pool.name),
-                escape_label(&member.backend.url)
+                escape_label(member.backend.url)
             );
             member.backend.metrics.response_time.encode(
                 &mut out,

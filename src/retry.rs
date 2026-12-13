@@ -46,10 +46,13 @@ impl Default for RetryBudget {
 
 impl RetryBudget {
     /// Credits `budget_ratio` of a retry for an original request.
+    ///
+    /// Deposits a whole retry with probability `budget_ratio` instead of a fraction every time:
+    /// the expected credit is identical, and the shared counter is written on one request in five
+    /// (at the default ratio) instead of on every request.
     pub fn deposit(&self, settings: &RetrySettings) {
-        let credit = (settings.budget_ratio * MILLI as f64) as i64;
-        if credit > 0 {
-            self.add(credit);
+        if settings.budget_ratio > 0.0 && fastrand::f64() < settings.budget_ratio {
+            self.add(MILLI);
         }
     }
 
@@ -154,11 +157,18 @@ mod tests {
     fn budget_allows_the_configured_fraction_of_requests() {
         let s = settings(0.2, 0);
         let budget = RetryBudget::default();
-        for _ in 0..100 {
+        for _ in 0..4_000 {
             budget.deposit(&s);
         }
-        let retries = (0..100).filter(|_| budget.try_withdraw(&s, 0)).count();
-        assert_eq!(retries, 20);
+        let retries = (0..4_000).filter(|_| budget.try_withdraw(&s, 0)).count();
+        // Binomial(4000, 0.2): mean 800, standard deviation about 25.
+        assert!((700..=900).contains(&retries), "{retries}");
+        let none = settings(0.0, 0);
+        let empty = RetryBudget::default();
+        for _ in 0..1_000 {
+            empty.deposit(&none);
+        }
+        assert!(!empty.try_withdraw(&none, 0));
     }
 
     #[test]
