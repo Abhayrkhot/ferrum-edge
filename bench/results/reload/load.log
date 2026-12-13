@@ -1,0 +1,6 @@
+steady/r1 sent=400000 ok=400000 success=100.0000% p50=3.04ms p99=4.51ms p99.9=5.88ms
+reloading/r1 sent=400000 ok=400000 success=100.0000% p50=3.00ms p99=4.44ms p99.9=5.57ms
+steady/r2 sent=400000 ok=400000 success=100.0000% p50=3.04ms p99=4.58ms p99.9=6.17ms
+reloading/r2 sent=400000 ok=400000 success=100.0000% p50=3.00ms p99=4.54ms p99.9=6.22ms
+steady/r3 sent=400000 ok=400000 success=100.0000% p50=3.01ms p99=4.52ms p99.9=5.98ms
+reloading/r3 sent=400000 ok=400000 success=100.0000% p50=2.97ms p99=4.41ms p99.9=6.18ms

@@ -1,0 +1,9 @@
+ferrum-unbounded/r1 sent=288000 ok=288000 success=100.0000% p50=10084.35ms p99=19988.48ms p99.9=20168.70ms
+ferrum-shed/r1 sent=288000 ok=168599 success=58.5413% p50=22.56ms p99=25.09ms p99.9=26.91ms
+nginx/r1 sent=288000 ok=288000 success=100.0000% p50=10158.08ms p99=20103.17ms p99.9=20283.39ms
+ferrum-unbounded/r2 sent=288000 ok=288000 success=100.0000% p50=10141.69ms p99=20086.78ms p99.9=20267.01ms
+ferrum-shed/r2 sent=288000 ok=168420 success=58.4792% p50=22.34ms p99=24.98ms p99.9=26.09ms
+nginx/r2 sent=288000 ok=288000 success=100.0000% p50=10182.66ms p99=20135.94ms p99.9=20316.16ms
+ferrum-unbounded/r3 sent=288000 ok=288000 success=100.0000% p50=10149.89ms p99=20070.40ms p99.9=20250.62ms
+ferrum-shed/r3 sent=288000 ok=168476 success=58.4986% p50=22.50ms p99=25.04ms p99.9=26.06ms
+nginx/r3 sent=288000 ok=288000 success=100.0000% p50=10100.74ms p99=20004.86ms p99.9=20185.09ms

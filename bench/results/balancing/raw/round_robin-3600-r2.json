@@ -1,0 +1,335 @@
+{
+  "label": "round_robin/3600/r2",
+  "url": "http://127.0.0.1:18080/payload",
+  "rate": 3600,
+  "duration_s": 30,
+  "connections": 1024,
+  "timeout_ms": 5000,
+  "sent": 108000,
+  "ok": 108000,
+  "non_2xx": 0,
+  "connect_errors": 0,
+  "other_errors": 0,
+  "timeouts": 0,
+  "success_rate": 1.0,
+  "achieved_rps": 3546.8900765376047,
+  "status_counts": {},
+  "latency_ok": {
+    "p50_ms": 5.515,
+    "p90_ms": 328.447,
+    "p99_ms": 436.735,
+    "p999_ms": 449.791,
+    "max_ms": 456.447,
+    "mean_ms": 82.76585869444453
+  },
+  "latency_all": {
+    "p50_ms": 5.515,
+    "p90_ms": 328.447,
+    "p99_ms": 436.735,
+    "p999_ms": 449.791,
+    "max_ms": 456.447,
+    "mean_ms": 82.76585869444453
+  },
+  "timeline": [
+    {
+      "t": 0,
+      "sent": 3601,
+      "ok": 3601,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.515,
+      "p99_ms": 28.911
+    },
+    {
+      "t": 1,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.459,
+      "p99_ms": 36.959
+    },
+    {
+      "t": 2,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.483,
+      "p99_ms": 48.287
+    },
+    {
+      "t": 3,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.515,
+      "p99_ms": 75.775
+    },
+    {
+      "t": 4,
+      "sent": 3599,
+      "ok": 3599,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.511,
+      "p99_ms": 86.079
+    },
+    {
+      "t": 5,
+      "sent": 3601,
+      "ok": 3601,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.495,
+      "p99_ms": 97.535
+    },
+    {
+      "t": 6,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.511,
+      "p99_ms": 110.335
+    },
+    {
+      "t": 7,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.527,
+      "p99_ms": 131.199
+    },
+    {
+      "t": 8,
+      "sent": 3599,
+      "ok": 3599,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.531,
+      "p99_ms": 145.151
+    },
+    {
+      "t": 9,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.523,
+      "p99_ms": 161.663
+    },
+    {
+      "t": 10,
+      "sent": 3601,
+      "ok": 3601,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.467,
+      "p99_ms": 182.399
+    },
+    {
+      "t": 11,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.511,
+      "p99_ms": 197.759
+    },
+    {
+      "t": 12,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.535,
+      "p99_ms": 216.575
+    },
+    {
+      "t": 13,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.467,
+      "p99_ms": 233.599
+    },
+    {
+      "t": 14,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.535,
+      "p99_ms": 255.359
+    },
+    {
+      "t": 15,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.515,
+      "p99_ms": 273.663
+    },
+    {
+      "t": 16,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.535,
+      "p99_ms": 294.399
+    },
+    {
+      "t": 17,
+      "sent": 3599,
+      "ok": 3599,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.491,
+      "p99_ms": 306.175
+    },
+    {
+      "t": 18,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.495,
+      "p99_ms": 319.231
+    },
+    {
+      "t": 19,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.555,
+      "p99_ms": 326.655
+    },
+    {
+      "t": 20,
+      "sent": 3601,
+      "ok": 3601,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.551,
+      "p99_ms": 332.287
+    },
+    {
+      "t": 21,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.499,
+      "p99_ms": 339.711
+    },
+    {
+      "t": 22,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.487,
+      "p99_ms": 358.399
+    },
+    {
+      "t": 23,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.551,
+      "p99_ms": 366.591
+    },
+    {
+      "t": 24,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.531,
+      "p99_ms": 385.791
+    },
+    {
+      "t": 25,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.531,
+      "p99_ms": 404.735
+    },
+    {
+      "t": 26,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.583,
+      "p99_ms": 419.071
+    },
+    {
+      "t": 27,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.539,
+      "p99_ms": 429.055
+    },
+    {
+      "t": 28,
+      "sent": 3600,
+      "ok": 3600,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.511,
+      "p99_ms": 437.503
+    },
+    {
+      "t": 29,
+      "sent": 3599,
+      "ok": 3599,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 5.543,
+      "p99_ms": 452.351
+    }
+  ]
+}

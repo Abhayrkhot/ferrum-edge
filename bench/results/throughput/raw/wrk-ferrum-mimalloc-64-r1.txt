@@ -1,0 +1,13 @@
+Running 15s test @ http://127.0.0.1:18080/payload?size=64
+  4 threads and 256 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.95ms  761.11us  14.63ms   80.59%
+    Req/Sec    33.38k     6.12k  139.39k    88.19%
+  Latency Distribution
+     50%    1.86ms
+     75%    2.25ms
+     90%    2.72ms
+     99%    4.70ms
+  1995868 requests in 15.10s, 464.43MB read
+Requests/sec: 132183.81
+Transfer/sec:     30.76MB

@@ -1,9 +1,9 @@
-date: 2026-12-13T03:20:33+00:00
+date: 2026-12-13T16:42:33+00:00
 kernel: 7.0.0-44-generic
 cpu: 12th Gen Intel(R) Core(TM) i7-12700H
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
 nginx: nginx version: nginx/1.30.7
 wrk: wrk 4.2.0 [epoll] Copyright (C) 2012 Will Glozer
-ferrum commit: 16c7f8f (dirty)
+ferrum commit: aecf3ce (bench/run_all.sh builds the binaries once, at the start of the run; runtime code is identical at b44d6b7)
 cpus: proxy=0-3 upstream=4-7 client=8-11
-loadavg: 5.66 6.65 5.96
+loadavg: 3.44 4.55 3.49

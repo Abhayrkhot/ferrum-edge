@@ -1,5 +1,50 @@
-{"contender": "direct", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39846.4, "p50_ms": 0.89, "p90_ms": 1.46, "p99_ms": 1.84, "p999_ms": 2.11, "p9999_ms": 3.3}
-{"contender": "hyper-forward", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39843.71, "p50_ms": 1.01, "p90_ms": 1.63, "p99_ms": 2.08, "p999_ms": 2.51, "p9999_ms": 3.38}
-{"contender": "ferrum", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39845.78, "p50_ms": 1.15, "p90_ms": 2.15, "p99_ms": 18.98, "p999_ms": 34.33, "p9999_ms": 41.95}
-{"contender": "nginx", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39844.8, "p50_ms": 0.96, "p90_ms": 1.58, "p99_ms": 2.05, "p999_ms": 2.3, "p9999_ms": 2.76}
-{"contender": "direct", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39845.02, "p50_ms": 0.92, "p90_ms": 1.5, "p99_ms": 1.93, "p999_ms": 2.17, "p9999_ms": 3.19}
+{"contender": "direct", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39846.16, "p50_ms": 0.94, "p90_ms": 1.55, "p99_ms": 2.03, "p999_ms": 3.49, "p9999_ms": 4.87, "pcore_busy_before": 12}
+{"contender": "hyper-forward", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39843.74, "p50_ms": 1.1, "p90_ms": 1.84, "p99_ms": 3.94, "p999_ms": 5.75, "p9999_ms": 7.09, "pcore_busy_before": 6}
+{"contender": "ferrum", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39843.09, "p50_ms": 1.22, "p90_ms": 2.43, "p99_ms": 5.66, "p999_ms": 9.1, "p9999_ms": 13.28, "pcore_busy_before": 7}
+{"contender": "ferrum-mimalloc", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39839.92, "p50_ms": 1.19, "p90_ms": 2.08, "p99_ms": 4.64, "p999_ms": 6.68, "p9999_ms": 9.06, "pcore_busy_before": 6}
+{"contender": "nginx", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39844.11, "p50_ms": 1.01, "p90_ms": 1.68, "p99_ms": 2.26, "p999_ms": 3.62, "p9999_ms": 4.97, "pcore_busy_before": 9}
+{"contender": "direct", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39844.24, "p50_ms": 0.93, "p90_ms": 1.53, "p99_ms": 2.02, "p999_ms": 3.37, "p9999_ms": 4.93, "pcore_busy_before": 8}
+{"contender": "hyper-forward", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39844.26, "p50_ms": 1.05, "p90_ms": 1.75, "p99_ms": 2.22, "p999_ms": 2.78, "p9999_ms": 3.59, "pcore_busy_before": 14}
+{"contender": "ferrum", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39843.36, "p50_ms": 1.41, "p90_ms": 3.55, "p99_ms": 16.12, "p999_ms": 26.75, "p9999_ms": 36.38, "pcore_busy_before": 11}
+{"contender": "ferrum-mimalloc", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39842.42, "p50_ms": 1.15, "p90_ms": 1.92, "p99_ms": 3.52, "p999_ms": 11.45, "p9999_ms": 16.11, "pcore_busy_before": 6}
+{"contender": "nginx", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39843.63, "p50_ms": 1.01, "p90_ms": 1.7, "p99_ms": 2.66, "p999_ms": 5.8, "p9999_ms": 8.04, "pcore_busy_before": 7}
+{"contender": "direct", "payload": 1024, "round": 2, "rate": 40000, "achieved_rps": 39844.75, "p50_ms": 0.92, "p90_ms": 1.5, "p99_ms": 1.93, "p999_ms": 2.33, "p9999_ms": 3.64, "pcore_busy_before": 11}
+{"contender": "hyper-forward", "payload": 1024, "round": 2, "rate": 40000, "achieved_rps": 39843.91, "p50_ms": 1.03, "p90_ms": 1.67, "p99_ms": 2.19, "p999_ms": 15.83, "p9999_ms": 22.77, "pcore_busy_before": 12}
+{"contender": "ferrum", "payload": 1024, "round": 2, "rate": 40000, "achieved_rps": 39845.0, "p50_ms": 1.11, "p90_ms": 1.82, "p99_ms": 2.49, "p999_ms": 4.58, "p9999_ms": 6.53, "pcore_busy_before": 7}
+{"contender": "ferrum-mimalloc", "payload": 1024, "round": 2, "rate": 40000, "achieved_rps": 39846.34, "p50_ms": 1.04, "p90_ms": 1.7, "p99_ms": 2.16, "p999_ms": 2.93, "p9999_ms": 4.39, "pcore_busy_before": 9}
+{"contender": "nginx", "payload": 1024, "round": 2, "rate": 40000, "achieved_rps": 39845.1, "p50_ms": 0.96, "p90_ms": 1.58, "p99_ms": 2.08, "p999_ms": 2.71, "p9999_ms": 3.82, "pcore_busy_before": 13}
+{"contender": "direct", "payload": 16384, "round": 2, "rate": 40000, "achieved_rps": 39844.76, "p50_ms": 0.92, "p90_ms": 1.49, "p99_ms": 1.92, "p999_ms": 2.31, "p9999_ms": 3.67, "pcore_busy_before": 13}
+{"contender": "hyper-forward", "payload": 16384, "round": 2, "rate": 40000, "achieved_rps": 39844.61, "p50_ms": 1.19, "p90_ms": 2.31, "p99_ms": 6.37, "p999_ms": 9.11, "p9999_ms": 11.18, "pcore_busy_before": 7}
+{"contender": "ferrum", "payload": 16384, "round": 2, "rate": 40000, "achieved_rps": 39842.05, "p50_ms": 2.8, "p90_ms": 6.79, "p99_ms": 11.45, "p999_ms": 17.73, "p9999_ms": 22.53, "pcore_busy_before": 6}
+{"contender": "ferrum-mimalloc", "payload": 16384, "round": 2, "rate": 40000, "achieved_rps": 39843.92, "p50_ms": 2.21, "p90_ms": 5.66, "p99_ms": 9.55, "p999_ms": 14.66, "p9999_ms": 17.5, "pcore_busy_before": 6}
+{"contender": "nginx", "payload": 16384, "round": 2, "rate": 40000, "achieved_rps": 39845.29, "p50_ms": 1.0, "p90_ms": 1.68, "p99_ms": 2.45, "p999_ms": 5.44, "p9999_ms": 8.24, "pcore_busy_before": 8}
+{"contender": "direct", "payload": 1024, "round": 3, "rate": 40000, "achieved_rps": 39845.49, "p50_ms": 0.91, "p90_ms": 1.48, "p99_ms": 1.9, "p999_ms": 2.3, "p9999_ms": 3.78, "pcore_busy_before": 13}
+{"contender": "hyper-forward", "payload": 1024, "round": 3, "rate": 40000, "achieved_rps": 39844.35, "p50_ms": 1.31, "p90_ms": 3.15, "p99_ms": 6.82, "p999_ms": 9.33, "p9999_ms": 11.38, "pcore_busy_before": 7}
+{"contender": "ferrum", "payload": 1024, "round": 3, "rate": 40000, "achieved_rps": 39845.04, "p50_ms": 1.06, "p90_ms": 1.74, "p99_ms": 2.21, "p999_ms": 2.79, "p9999_ms": 3.72, "pcore_busy_before": 8}
+{"contender": "ferrum-mimalloc", "payload": 1024, "round": 3, "rate": 40000, "achieved_rps": 39841.51, "p50_ms": 1.06, "p90_ms": 1.77, "p99_ms": 3.24, "p999_ms": 6.1, "p9999_ms": 7.75, "pcore_busy_before": 13}
+{"contender": "nginx", "payload": 1024, "round": 3, "rate": 40000, "achieved_rps": 39844.43, "p50_ms": 1.01, "p90_ms": 1.67, "p99_ms": 2.28, "p999_ms": 3.9, "p9999_ms": 5.16, "pcore_busy_before": 6}
+{"contender": "direct", "payload": 16384, "round": 3, "rate": 40000, "achieved_rps": 39844.91, "p50_ms": 0.97, "p90_ms": 1.61, "p99_ms": 2.11, "p999_ms": 3.7, "p9999_ms": 6.04, "pcore_busy_before": 6}
+{"contender": "hyper-forward", "payload": 16384, "round": 3, "rate": 40000, "achieved_rps": 39844.69, "p50_ms": 1.25, "p90_ms": 2.12, "p99_ms": 3.95, "p999_ms": 10.42, "p9999_ms": 16.78, "pcore_busy_before": 9}
+{"contender": "ferrum", "payload": 16384, "round": 3, "rate": 40000, "achieved_rps": 39843.18, "p50_ms": 1.1, "p90_ms": 1.85, "p99_ms": 2.56, "p999_ms": 4.32, "p9999_ms": 6.35, "pcore_busy_before": 12}
+{"contender": "ferrum-mimalloc", "payload": 16384, "round": 3, "rate": 40000, "achieved_rps": 39843.93, "p50_ms": 1.1, "p90_ms": 1.83, "p99_ms": 2.37, "p999_ms": 3.14, "p9999_ms": 4.08, "pcore_busy_before": 12}
+{"contender": "nginx", "payload": 16384, "round": 3, "rate": 40000, "achieved_rps": 39843.79, "p50_ms": 1.48, "p90_ms": 4.1, "p99_ms": 7.65, "p999_ms": 12.23, "p9999_ms": 16.22, "pcore_busy_before": 11}
+{"contender": "direct", "payload": 1024, "round": 4, "rate": 40000, "achieved_rps": 39843.76, "p50_ms": 0.95, "p90_ms": 1.57, "p99_ms": 2.05, "p999_ms": 3.17, "p9999_ms": 5.33, "pcore_busy_before": 7}
+{"contender": "hyper-forward", "payload": 1024, "round": 4, "rate": 40000, "achieved_rps": 39844.95, "p50_ms": 1.02, "p90_ms": 1.66, "p99_ms": 2.12, "p999_ms": 2.69, "p9999_ms": 3.79, "pcore_busy_before": 6}
+{"contender": "ferrum", "payload": 1024, "round": 4, "rate": 40000, "achieved_rps": 39844.12, "p50_ms": 1.16, "p90_ms": 1.95, "p99_ms": 2.76, "p999_ms": 3.74, "p9999_ms": 5.7, "pcore_busy_before": 11}
+{"contender": "ferrum-mimalloc", "payload": 1024, "round": 4, "rate": 40000, "achieved_rps": 39844.24, "p50_ms": 1.03, "p90_ms": 1.68, "p99_ms": 2.12, "p999_ms": 2.61, "p9999_ms": 3.27, "pcore_busy_before": 19}
+{"contender": "nginx", "payload": 1024, "round": 4, "rate": 40000, "achieved_rps": 39844.06, "p50_ms": 0.95, "p90_ms": 1.56, "p99_ms": 2.02, "p999_ms": 2.32, "p9999_ms": 3.02, "pcore_busy_before": 12}
+{"contender": "direct", "payload": 16384, "round": 4, "rate": 40000, "achieved_rps": 39844.93, "p50_ms": 0.92, "p90_ms": 1.51, "p99_ms": 1.97, "p999_ms": 2.99, "p9999_ms": 4.34, "pcore_busy_before": 7}
+{"contender": "hyper-forward", "payload": 16384, "round": 4, "rate": 40000, "achieved_rps": 39844.3, "p50_ms": 1.03, "p90_ms": 1.69, "p99_ms": 2.16, "p999_ms": 2.8, "p9999_ms": 3.39, "pcore_busy_before": 20}
+{"contender": "ferrum", "payload": 16384, "round": 4, "rate": 40000, "achieved_rps": 39844.11, "p50_ms": 1.09, "p90_ms": 1.82, "p99_ms": 2.47, "p999_ms": 3.77, "p9999_ms": 4.98, "pcore_busy_before": 13}
+{"contender": "ferrum-mimalloc", "payload": 16384, "round": 4, "rate": 40000, "achieved_rps": 39844.45, "p50_ms": 1.15, "p90_ms": 1.92, "p99_ms": 2.81, "p999_ms": 4.61, "p9999_ms": 5.88, "pcore_busy_before": 7}
+{"contender": "nginx", "payload": 16384, "round": 4, "rate": 40000, "achieved_rps": 39845.12, "p50_ms": 1.0, "p90_ms": 1.67, "p99_ms": 2.45, "p999_ms": 5.51, "p9999_ms": 7.47, "pcore_busy_before": 6}
+{"contender": "direct", "payload": 1024, "round": 5, "rate": 40000, "achieved_rps": 39844.66, "p50_ms": 0.93, "p90_ms": 1.54, "p99_ms": 2.02, "p999_ms": 2.69, "p9999_ms": 3.71, "pcore_busy_before": 18}
+{"contender": "hyper-forward", "payload": 1024, "round": 5, "rate": 40000, "achieved_rps": 39843.84, "p50_ms": 1.08, "p90_ms": 1.76, "p99_ms": 2.63, "p999_ms": 4.62, "p9999_ms": 5.99, "pcore_busy_before": 7}
+{"contender": "ferrum", "payload": 1024, "round": 5, "rate": 40000, "achieved_rps": 39843.61, "p50_ms": 1.1, "p90_ms": 1.82, "p99_ms": 2.62, "p999_ms": 4.51, "p9999_ms": 6.35, "pcore_busy_before": 8}
+{"contender": "ferrum-mimalloc", "payload": 1024, "round": 5, "rate": 40000, "achieved_rps": 39843.81, "p50_ms": 1.11, "p90_ms": 1.81, "p99_ms": 2.47, "p999_ms": 4.21, "p9999_ms": 6.53, "pcore_busy_before": 6}
+{"contender": "nginx", "payload": 1024, "round": 5, "rate": 40000, "achieved_rps": 39843.77, "p50_ms": 1.0, "p90_ms": 1.67, "p99_ms": 2.34, "p999_ms": 4.16, "p9999_ms": 5.59, "pcore_busy_before": 8}
+{"contender": "direct", "payload": 16384, "round": 5, "rate": 40000, "achieved_rps": 39845.52, "p50_ms": 0.97, "p90_ms": 1.6, "p99_ms": 2.1, "p999_ms": 3.13, "p9999_ms": 5.09, "pcore_busy_before": 6}
+{"contender": "hyper-forward", "payload": 16384, "round": 5, "rate": 40000, "achieved_rps": 39844.1, "p50_ms": 1.1, "p90_ms": 1.84, "p99_ms": 3.35, "p999_ms": 6.04, "p9999_ms": 8.68, "pcore_busy_before": 8}
+{"contender": "ferrum", "payload": 16384, "round": 5, "rate": 40000, "achieved_rps": 39844.2, "p50_ms": 1.14, "p90_ms": 1.91, "p99_ms": 2.87, "p999_ms": 5.11, "p9999_ms": 6.51, "pcore_busy_before": 7}
+{"contender": "ferrum-mimalloc", "payload": 16384, "round": 5, "rate": 40000, "achieved_rps": 39844.65, "p50_ms": 1.14, "p90_ms": 1.9, "p99_ms": 2.91, "p999_ms": 5.99, "p9999_ms": 8.3, "pcore_busy_before": 8}
+{"contender": "nginx", "payload": 16384, "round": 5, "rate": 40000, "achieved_rps": 39842.88, "p50_ms": 1.01, "p90_ms": 1.68, "p99_ms": 2.53, "p999_ms": 6.16, "p9999_ms": 8.45, "pcore_busy_before": 7}
