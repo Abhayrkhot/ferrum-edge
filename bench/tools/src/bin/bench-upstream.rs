@@ -121,8 +121,12 @@ async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
                 return reply(&state, StatusCode::BAD_REQUEST, "bad value\n");
             };
             match key {
-                "delay-ms" => state.delay_us.store((number * 1e3) as u64, Ordering::Relaxed),
-                "error-rate" => state.error_ppm.store((number * 1e6) as u64, Ordering::Relaxed),
+                "delay-ms" => state
+                    .delay_us
+                    .store((number * 1e3) as u64, Ordering::Relaxed),
+                "error-rate" => state
+                    .error_ppm
+                    .store((number * 1e6) as u64, Ordering::Relaxed),
                 _ => return reply(&state, StatusCode::NOT_FOUND, "unknown setting\n"),
             }
             return reply(&state, StatusCode::OK, "ok\n");
@@ -135,17 +139,30 @@ async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
         None => None,
     };
     let delay_us = state.delay_us.load(Ordering::Relaxed)
-        + if state.jitter_us > 0 { fastrand::u64(0..=state.jitter_us) } else { 0 };
+        + if state.jitter_us > 0 {
+            fastrand::u64(0..=state.jitter_us)
+        } else {
+            0
+        };
     if delay_us > 0 {
         tokio::time::sleep(Duration::from_micros(delay_us)).await;
     }
     state.served.fetch_add(1, Ordering::Relaxed);
     let error_ppm = state.error_ppm.load(Ordering::Relaxed);
     if error_ppm > 0 && fastrand::u64(0..1_000_000) < error_ppm {
-        return reply(&state, StatusCode::INTERNAL_SERVER_ERROR, "injected error\n");
+        return reply(
+            &state,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "injected error\n",
+        );
     }
     if req.method() == Method::POST && path == "/echo" {
-        let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+        let body = req
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default();
         return reply(&state, StatusCode::OK, body);
     }
     let size = req
@@ -154,7 +171,9 @@ async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
         .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("size=")))
         .and_then(|v| v.parse::<usize>().ok());
     match size {
-        Some(size) if size <= state.payload.len() => reply(&state, StatusCode::OK, state.payload.slice(..size)),
+        Some(size) if size <= state.payload.len() => {
+            reply(&state, StatusCode::OK, state.payload.slice(..size))
+        }
         Some(size) => reply(&state, StatusCode::OK, Bytes::from(vec![b'x'; size])),
         None => reply(&state, StatusCode::OK, state.payload.clone()),
     }
@@ -170,7 +189,8 @@ fn main() {
     runtime.build().unwrap().block_on(async move {
         let state = Arc::new(State {
             name: args.name,
-            payload: Bytes::from(vec![b'x'; args.payload_bytes.max(1 << 20)]).slice(..args.payload_bytes),
+            payload: Bytes::from(vec![b'x'; args.payload_bytes.max(1 << 20)])
+                .slice(..args.payload_bytes),
             healthy: AtomicBool::new(true),
             delay_us: AtomicU64::new((args.delay_ms * 1e3) as u64),
             jitter_us: (args.jitter_ms * 1e3) as u64,
@@ -182,7 +202,9 @@ fn main() {
         let listener = TcpListener::bind(args.listen).await.expect("bind");
         eprintln!("bench-upstream listening on {}", args.listen);
         loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
             let _ = stream.set_nodelay(true);
             state.connections.fetch_add(1, Ordering::Relaxed);
             let state = state.clone();

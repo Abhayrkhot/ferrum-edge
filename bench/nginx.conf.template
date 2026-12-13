@@ -2,6 +2,9 @@
 # the placeholders. Tuned the way production nginx is for this workload: one worker per CPU with
 # affinity, reuseport, epoll, keep-alive to upstreams with a large idle pool, access log off,
 # and the same forwarding headers the proxy adds (X-Forwarded-For/Proto/Host, X-Request-ID).
+# proxy_max_temp_file_size 0 keeps large responses in memory and streams them once buffers fill;
+# with the default, nginx spills responses over its buffer size to temporary files on disk, which
+# made it four times slower than direct at 256 KiB.
 worker_processes @WORKERS@;
 worker_cpu_affinity @CPUMASK@;
 worker_rlimit_nofile 524288;
@@ -19,6 +22,7 @@ http {
     tcp_nodelay on;
     keepalive_timeout 65s;
     keepalive_requests 10000000;
+    proxy_max_temp_file_size 0;
     @HTTP_EXTRA@
 
     upstream backend {

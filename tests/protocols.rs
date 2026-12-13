@@ -271,6 +271,46 @@ async fn tls_listener_negotiates_h2_and_http1_with_alpn() {
 }
 
 #[tokio::test]
+async fn reload_rotates_the_server_certificate_for_new_connections() {
+    let (first, second) = (Pki::new("rotate-a"), Pki::new("rotate-b"));
+    let (upstream, _) = named_backend("ok", Duration::ZERO).await;
+    let config = |pki: &Pki| {
+        format!(
+            "[tls]\ncert_file = '{}'\nkey_file = '{}'\n{}",
+            path(&pki.cert),
+            path(&pki.key),
+            backends(&[&upstream.url])
+        )
+    };
+    let proxy = TestProxy::start(&config(&first)).await;
+    let https_url = format!("{}/x", proxy.url.replace("http://", "https://"));
+    let trusting = |pki: &Pki| {
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(pki.client_config(&[], false))
+            .https_only()
+            .enable_http1()
+            .build();
+        let client: Client<_, Body> = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build(connector);
+        client
+    };
+    let request = || Request::get(&https_url).body(empty()).unwrap();
+    assert!(trusting(&first).request(request()).await.is_ok());
+    assert!(trusting(&second).request(request()).await.is_err());
+
+    assert_eq!(proxy.reload(&config(&second)).await.unwrap(), 2);
+    assert!(
+        trusting(&second).request(request()).await.is_ok(),
+        "new certificate served"
+    );
+    assert!(
+        trusting(&first).request(request()).await.is_err(),
+        "old certificate retired"
+    );
+}
+
+#[tokio::test]
 async fn tls_listener_can_require_client_certificates() {
     let pki = Pki::new("mtls-down");
     let (upstream, _) = named_backend("ok", Duration::ZERO).await;

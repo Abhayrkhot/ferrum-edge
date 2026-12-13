@@ -1,0 +1,61 @@
+# Prometheus alerting rules for the HTTP reverse proxy. Thresholds are starting points; tune per service.
+groups:
+  - name: http-reverse-proxy
+    rules:
+      - alert: ProxyHighErrorRatio
+        expr: |
+          sum by (route) (rate(proxy_route_responses_total{code="5xx"}[5m]))
+            / sum by (route) (rate(proxy_route_responses_total[5m])) > 0.02
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "More than 2% of responses on route {{ $labels.route }} are 5xx"
+
+      - alert: ProxySlowRoute
+        expr: |
+          histogram_quantile(0.99, sum by (route, le) (rate(proxy_route_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "p99 latency on route {{ $labels.route }} is above 1 s"
+
+      - alert: ProxyNoHealthyBackends
+        expr: sum by (pool) (proxy_backend_available) == 0
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "Pool {{ $labels.pool }} has no available backends"
+
+      - alert: ProxyCircuitOpen
+        expr: proxy_backend_breaker_state == 1
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Circuit for {{ $labels.backend }} in pool {{ $labels.pool }} has been open for 5 minutes"
+
+      - alert: ProxyRetryBudgetExhausted
+        expr: rate(proxy_pool_retry_budget_exhausted_total[5m]) > 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Pool {{ $labels.pool }} keeps exhausting its retry budget: failures are not transient"
+
+      - alert: ProxyShedding
+        expr: sum by (reason) (rate(proxy_rejected_total{reason=~"global_overload|pool_queue_full|pool_queue_timeout"}[5m])) > 1
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "The proxy is shedding load ({{ $labels.reason }}); add capacity or raise limits"
+
+      - alert: ProxyConfigReloadFailed
+        expr: increase(proxy_config_reloads_total{result="failure"}[15m]) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "A configuration reload was rejected; the previous configuration is still serving"
+
+      - alert: ProxyAccessLogDropping
+        expr: rate(proxy_access_log_dropped_total[5m]) > 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Access-log lines are being dropped; the log sink cannot keep up"

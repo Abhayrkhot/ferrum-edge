@@ -1,0 +1,6 @@
+target
+bench
+docs
+.git
+.github
+*.md

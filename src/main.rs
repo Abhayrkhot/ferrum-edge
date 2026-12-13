@@ -3,6 +3,10 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::Parser;
 use http_reverse_proxy::{Config, Proxy, shutdown_signal};
 use socket2::{Domain, Protocol, Socket, Type};

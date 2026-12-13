@@ -167,6 +167,46 @@ print(total)
 PY
 }
 
+# Busy fraction (0-100) of the P-cores (CPUs 0-11) over one second, from /proc/stat.
+pcore_busy() {
+  python3 - <<'PY'
+import time
+def sample():
+    out = {}
+    for line in open("/proc/stat"):
+        parts = line.split()
+        if parts[0].startswith("cpu") and parts[0] != "cpu":
+            cpu = int(parts[0][3:])
+            if cpu < 12:
+                values = list(map(int, parts[1:]))
+                out[cpu] = (sum(values), values[3] + values[4])
+    return out
+a = sample(); time.sleep(1); b = sample()
+total = sum(b[c][0] - a[c][0] for c in a); idle = sum(b[c][1] - a[c][1] for c in a)
+print(round(100 * (1 - idle / max(total, 1))))
+PY
+}
+
+# The machine is shared. Before each measurement, wait until the P-cores are mostly idle for
+# three consecutive seconds (QUIET_PCT, default 20%), so a neighbour's burst does not land inside
+# a run. Gives up waiting after QUIET_MAX_WAIT seconds and measures anyway, logging it.
+QUIET_PCT=${QUIET_PCT:-20}
+QUIET_MAX_WAIT=${QUIET_MAX_WAIT:-1800}
+wait_quiet() {
+  local streak=0 waited=0 busy
+  while (( streak < 3 )); do
+    busy=$(pcore_busy)
+    if (( busy <= QUIET_PCT )); then streak=$((streak + 1)); else streak=0; fi
+    waited=$((waited + 1))
+    if (( waited > QUIET_MAX_WAIT )); then
+      log "machine still busy (${busy}%) after ${QUIET_MAX_WAIT}s; measuring anyway"
+      break
+    fi
+    if (( waited % 60 == 0 )); then log "waiting for a quiet machine (P-cores ${busy}% busy)"; fi
+  done
+  LAST_BUSY=${busy:-0}
+}
+
 machine_info() {
   {
     echo "date: $(date -Is)"

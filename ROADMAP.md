@@ -1,43 +1,49 @@
-# Production roadmap
+# Roadmap
 
-The proxy is kept releasable at every milestone. Each checkbox requires integration tests and a
-clean `cargo clippy --all-targets -- -D warnings` run.
+Every checked item ships with integration tests over real sockets and a clean
+`cargo clippy --all-targets -- -D warnings`. Unchecked items are not started.
 
 ## Routing and live configuration
 
-- [ ] Named backend pools ([design gates](docs/stage-2-design-gates.md) locked)
-- [ ] Host, path-prefix, and header route matching
-- [ ] Per-route policies, rewrites, and timeouts
-- [ ] Validated atomic reload on SIGHUP
+- [x] Named backend pools ([design gates](docs/stage-2-design-gates.md))
+- [x] Host (exact and wildcard), segment-aware path-prefix and header route matching
+- [x] Per-route rate limits, prefix strip/rewrite, timeouts and Host preservation
+- [x] Validated atomic reload on SIGHUP and `POST /_proxy/reload`, preserving backend state
+- [ ] Service discovery (DNS SRV or Kubernetes EndpointSlices) feeding pools
 
 ## Resilience and overload control
 
 - [x] Global concurrency load shedding
-- [x] Active health checks and passive circuit breaking
-- [ ] Per-pool concurrency and bounded queues
-- [ ] Token-bucket limits by route, IP, and API key
-- [ ] Closed/open/half-open circuit state with cooldown and probe budgets
-- [ ] Idempotent retry budgets with bounded replayable bodies and jittered backoff
+- [x] Active health checks with thresholds; passive circuit breaking
+- [x] Per-pool concurrency limits with bounded FIFO queues
+- [x] Token-bucket (GCRA) limits by route, client IP and API key
+- [x] Closed/open/half-open circuit state with exponential cooldown and probe budgets
+- [x] Idempotent retry budgets with bounded replayable bodies and jittered backoff
+- [ ] Per-route retry policies
+- [ ] Outlier ejection by latency, not only by failures
 
 ## Observability
 
-- [x] Structured request logs and request IDs
-- [x] Liveness and health-aware readiness endpoints
-- [x] Per-backend Prometheus counters and gauges
-- [ ] Labeled status counters and latency histograms
-- [ ] OpenTelemetry trace-context propagation and spans
+- [x] Structured access logs off the hot path, request IDs
+- [x] Liveness and draining-aware readiness endpoints
+- [x] Labeled status counters, latency histograms, retry/queue/rejection counters
+- [x] W3C trace-context propagation with per-hop span ids in access logs
+- [ ] OTLP span export
 
 ## Transport
 
-- [ ] Rustls downstream TLS with certificate reload
-- [ ] HTTPS and optional mTLS upstreams
-- [ ] HTTP/2 downstream and upstream
-- [ ] WebSocket upgrades, SSE tests, and disconnect cancellation tests
+- [x] Rustls downstream TLS with ALPN, certificate reload and optional client-cert auth
+- [x] HTTPS upstreams with custom CAs and mutual TLS
+- [x] HTTP/2 downstream (h2c and TLS) and upstream (h2c and TLS)
+- [x] WebSocket-style upgrades, SSE streaming and client-disconnect cancellation tests
+- [ ] WebSocket over HTTP/2 (RFC 8441)
+- [ ] HTTP/3
 
 ## Performance evidence
 
-- [ ] Reproducible payload servers and workload matrix
-- [ ] Failure injection for crash, timeout, and intermittent 5xx scenarios
-- [ ] Direct-versus-proxied and pooling ablation baselines
-- [ ] Automated median throughput and p50/p95/p99 report
-- [ ] CPU, memory, flamegraph, and socket-stat capture
+- [x] Reproducible upstream server, load generator and workload matrix ([bench/](bench))
+- [x] Failure injection for crash, hang and 5xx scenarios
+- [x] Direct, bare-hyper, nginx and pooling-ablation baselines
+- [x] Automated median and range report ([bench/summarize.py](bench/summarize.py))
+- [x] CPU per request, memory, flamegraph (`profiling` feature) and connection counts
+- [ ] Custom upstream connection pool driven from the request task (next throughput lever)
