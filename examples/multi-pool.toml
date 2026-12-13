@@ -52,8 +52,8 @@ pool = "billing"
 name = "canary"
 host = "*.example.com"
 headers = { "x-canary" = "1" }
-pool = "web"
-preserve_host = true
+pool = "api"
+preserve_host = true              # needs an HTTP/1.1 pool
 
 [[routes]]
 name = "web"
