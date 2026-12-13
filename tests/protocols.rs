@@ -52,7 +52,7 @@ impl Pki {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params
             .distinguished_name
-            .push(DnType::CommonName, "the proxy test CA");
+            .push(DnType::CommonName, "proxy test CA");
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
@@ -61,7 +61,7 @@ impl Pki {
             CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()]).unwrap();
         leaf_params
             .distinguished_name
-            .push(DnType::CommonName, "the proxy test leaf");
+            .push(DnType::CommonName, "proxy test leaf");
         leaf_params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -173,8 +173,8 @@ impl Drop for Pki {
     }
 }
 
-fn path(p: &Path) -> String {
-    p.display().to_string()
+fn toml_path(p: &Path) -> String {
+    toml::Value::String(p.display().to_string()).to_string()
 }
 
 /// Echoes the HTTP version the upstream saw.
@@ -219,10 +219,10 @@ async fn tls_listener_negotiates_h2_and_http1_with_alpn() {
     let pki = Pki::new("server");
     let upstream = version_backend().await;
     let proxy = TestProxy::start(&format!(
-        "health_checks = false\n[tls]\ncert_file = '{}'\nkey_file = '{}'\n{}",
-        path(&pki.cert),
-        path(&pki.key),
-        backends(&[&upstream.url])
+        "health_checks = false\n[tls]\ncert_file = {cert}\nkey_file = {key}\n{}",
+        backends(&[&upstream.url]),
+        cert = toml_path(&pki.cert),
+        key = toml_path(&pki.key),
     ))
     .await;
     let https_url = proxy.url.replace("http://", "https://");
@@ -261,10 +261,7 @@ async fn tls_listener_negotiates_h2_and_http1_with_alpn() {
     .await;
     assert!(
         eventually(Duration::from_secs(1), || async {
-            metric(
-                &proxy.metrics().await,
-                "proxy_tls_handshake_failures_total",
-            ) >= 1.0
+            metric(&proxy.metrics().await, "proxy_tls_handshake_failures_total") >= 1.0
         })
         .await
     );
@@ -276,10 +273,10 @@ async fn reload_rotates_the_server_certificate_for_new_connections() {
     let (upstream, _) = named_backend("ok", Duration::ZERO).await;
     let config = |pki: &Pki| {
         format!(
-            "[tls]\ncert_file = '{}'\nkey_file = '{}'\n{}",
-            path(&pki.cert),
-            path(&pki.key),
-            backends(&[&upstream.url])
+            "[tls]\ncert_file = {cert}\nkey_file = {key}\n{}",
+            backends(&[&upstream.url]),
+            cert = toml_path(&pki.cert),
+            key = toml_path(&pki.key),
         )
     };
     let proxy = TestProxy::start(&config(&first)).await;
@@ -315,11 +312,11 @@ async fn tls_listener_can_require_client_certificates() {
     let pki = Pki::new("mtls-down");
     let (upstream, _) = named_backend("ok", Duration::ZERO).await;
     let proxy = TestProxy::start(&format!(
-        "[tls]\ncert_file = '{}'\nkey_file = '{}'\nclient_ca_file = '{}'\n{}",
-        path(&pki.cert),
-        path(&pki.key),
-        path(&pki.ca),
-        backends(&[&upstream.url])
+        "[tls]\ncert_file = {cert}\nkey_file = {key}\nclient_ca_file = {ca}\n{}",
+        backends(&[&upstream.url]),
+        cert = toml_path(&pki.cert),
+        key = toml_path(&pki.key),
+        ca = toml_path(&pki.ca),
     ))
     .await;
     let https_url = proxy.url.replace("http://", "https://");
@@ -360,20 +357,20 @@ attempts = 1
 name = "mtls"
 backends = [{{ url = "{strict_url}" }}]
 [pools.upstream_tls]
-ca_file = "{ca}"
-client_cert_file = "{cert}"
-client_key_file = "{key}"
+ca_file = {ca}
+client_cert_file = {cert}
+client_key_file = {key}
 [[pools]]
 name = "h2tls"
 protocol = "http2"
 backends = [{{ url = "{plain_tls_url}" }}]
 [pools.upstream_tls]
-ca_file = "{ca}"
+ca_file = {ca}
 [[pools]]
 name = "nocert"
 backends = [{{ url = "{strict_url}" }}]
 [pools.upstream_tls]
-ca_file = "{ca}"
+ca_file = {ca}
 [[pools]]
 name = "untrusted"
 backends = [{{ url = "{plain_tls_url}" }}]
@@ -389,9 +386,9 @@ pool = "nocert"
 [[routes]]
 pool = "untrusted"
 "#,
-        ca = path(&pki.ca),
-        cert = path(&pki.cert),
-        key = path(&pki.key),
+        ca = toml_path(&pki.ca),
+        cert = toml_path(&pki.cert),
+        key = toml_path(&pki.key),
     ))
     .await;
     assert_eq!(
@@ -415,12 +412,70 @@ pool = "untrusted"
 }
 
 #[tokio::test]
+async fn reload_picks_up_rotated_upstream_tls_certificates() {
+    let first = Pki::new("up-rotate-a");
+    let second = Pki::new("up-rotate-b");
+    let (backend_url, _task) = second.tls_backend(true).await;
+
+    // Start with `first`'s CA/client cert, which `second`'s backend does not trust.
+    let dir = std::env::temp_dir().join(format!(
+        "proxy-up-rotate-{}-{}",
+        std::process::id(),
+        fastrand::u64(..)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_path = dir.join("ca.pem");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::copy(&first.ca, &ca_path).unwrap();
+    std::fs::copy(&first.cert, &cert_path).unwrap();
+    std::fs::copy(&first.key, &key_path).unwrap();
+
+    let cfg = format!(
+        r#"
+health_checks = false
+passive_failure_threshold = 0
+[retry]
+attempts = 1
+[[pools]]
+name = "up"
+backends = [{{ url = "{backend_url}" }}]
+[pools.upstream_tls]
+ca_file = {ca}
+client_cert_file = {cert}
+client_key_file = {key}
+[[routes]]
+pool = "up"
+"#,
+        ca = toml_path(&ca_path),
+        cert = toml_path(&cert_path),
+        key = toml_path(&key_path),
+    );
+    let proxy = TestProxy::start(&cfg).await;
+    assert_eq!(proxy.get("/before").await.0, StatusCode::BAD_GATEWAY);
+
+    // Overwrite the same paths with `second`'s CA/client cert and reload.
+    std::fs::copy(&second.ca, &ca_path).unwrap();
+    std::fs::copy(&second.cert, &cert_path).unwrap();
+    std::fs::copy(&second.key, &key_path).unwrap();
+    assert_eq!(proxy.reload(&cfg).await.unwrap(), 2);
+    assert_eq!(
+        proxy.get("/after").await,
+        (StatusCode::OK, "HTTP/1.1|true".into())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn tls_files_that_do_not_exist_fail_validation_at_startup() {
     let result = TestProxy::try_start(
         "[tls]\ncert_file = '/nonexistent/cert.pem'\nkey_file = '/nonexistent/key.pem'\n[[backends]]\nurl = 'http://127.0.0.1:9'\n",
     )
     .await;
-    assert!(matches!(result, Err(http_reverse_proxy::ProxyError::Tls { .. })));
+    assert!(matches!(
+        result,
+        Err(http_reverse_proxy::ProxyError::Tls { .. })
+    ));
 }
 
 async fn get_raw(address: &str, request: &[u8]) -> Vec<u8> {
@@ -552,4 +607,82 @@ async fn server_sent_events_stream_without_buffering() {
         "first event after {first_at:?}"
     );
     assert!(total >= Duration::from_millis(400), "stream took {total:?}");
+}
+
+#[tokio::test]
+async fn adaptive_protocol_negotiates_h2_over_tls_and_h1_over_cleartext() {
+    let pki = Pki::new("adaptive");
+    let (tls_url, _tls_task) = pki.tls_backend(false).await;
+    let plain = version_backend().await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+health_checks = false
+[[pools]]
+name = "tls_adaptive"
+protocol = "adaptive"
+backends = [{{ url = "{tls_url}" }}]
+[pools.upstream_tls]
+ca_file = {ca}
+[[pools]]
+name = "plain_adaptive"
+protocol = "adaptive"
+backends = [{{ url = "{plain_url}" }}]
+[[routes]]
+path_prefix = "/tls"
+pool = "tls_adaptive"
+[[routes]]
+pool = "plain_adaptive"
+"#,
+        ca = toml_path(&pki.ca),
+        plain_url = plain.url,
+    ))
+    .await;
+
+    assert_eq!(
+        proxy.get("/tls/x").await,
+        (StatusCode::OK, "HTTP/2.0|false".into())
+    );
+    assert_eq!(
+        proxy.get("/plain/x").await,
+        (StatusCode::OK, "HTTP/1.1".into())
+    );
+}
+
+#[tokio::test]
+async fn direct_pool_reuses_h1_idle_connections_across_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conn_counter = connections.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            conn_counter.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let service = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(text(StatusCode::OK, "ok"))
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let proxy = TestProxy::start(&format!(
+        "health_checks = false\n[[backends]]\nurl = 'http://{addr}'\n"
+    ))
+    .await;
+    for _ in 0..10 {
+        assert_eq!(proxy.get("/reuse").await, (StatusCode::OK, "ok".into()));
+    }
+    assert_eq!(
+        connections.load(Ordering::Relaxed),
+        1,
+        "sequential requests should reuse one pooled HTTP/1.1 connection"
+    );
+    server_task.abort();
 }

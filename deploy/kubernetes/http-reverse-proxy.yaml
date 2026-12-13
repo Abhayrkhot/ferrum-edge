@@ -54,8 +54,11 @@ spec:
           image: ghcr.io/abhayrkhot/http-reverse-proxy:latest
           args: ["--config", "/etc/http-reverse-proxy/proxy.toml"]
           ports:
-            - { name: http, containerPort: 8080 }
-            - { name: admin, containerPort: 9090 }
+            - { name: http, containerPort: 8080, protocol: TCP }
+            - { name: https, containerPort: 8443, protocol: TCP }
+            - { name: http3, containerPort: 8443, protocol: UDP }
+            - { name: admin, containerPort: 9090, protocol: TCP }
+          # With admin_bearer_token set, probes stay unauthenticated when admin_public_probes = true.
           readinessProbe:
             httpGet: { path: /_proxy/ready, port: admin }
             periodSeconds: 2
@@ -84,7 +87,9 @@ metadata:
 spec:
   selector: { app.kubernetes.io/name: http-reverse-proxy }
   ports:
-    - { name: http, port: 80, targetPort: http }
+    - { name: http, port: 80, targetPort: http, protocol: TCP }
+    - { name: https, port: 443, targetPort: https, protocol: TCP }
+    - { name: http3, port: 443, targetPort: http3, protocol: UDP }
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

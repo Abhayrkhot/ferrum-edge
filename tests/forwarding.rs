@@ -12,9 +12,9 @@ use std::{
 
 use bytes::Bytes;
 use common::*;
-use http_reverse_proxy::Config;
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use http_reverse_proxy::Config;
 use hyper::body::Incoming;
 
 #[tokio::test]
@@ -344,10 +344,7 @@ async fn streaming_body_holds_concurrency_permit_until_dropped() {
     let metrics = proxy.metrics().await;
     assert_eq!(metric(&metrics, "proxy_requests_total"), 2.0);
     assert_eq!(
-        metric(
-            &metrics,
-            "proxy_rejected_total{reason=\"global_overload\"}"
-        ),
+        metric(&metrics, "proxy_rejected_total{reason=\"global_overload\"}"),
         1.0
     );
     assert_eq!(metric(&metrics, "proxy_available_capacity"), 0.0);

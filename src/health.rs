@@ -84,7 +84,9 @@ pub(crate) async fn probe(pool: &Pool, backend: &Backend) -> bool {
             concat!("http-reverse-proxy-health/", env!("CARGO_PKG_VERSION")),
         )
         .version(match pool.settings.transport.protocol {
-            crate::config::UpstreamProtocol::Http1 => http::Version::HTTP_11,
+            crate::config::UpstreamProtocol::Http1 | crate::config::UpstreamProtocol::Adaptive => {
+                http::Version::HTTP_11
+            }
             crate::config::UpstreamProtocol::Http2 => http::Version::HTTP_2,
         })
         .body(body::empty())

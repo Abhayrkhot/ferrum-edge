@@ -103,10 +103,7 @@ async fn overload_is_shed_instead_of_queued_unboundedly() {
     assert!(ok > 0 && shed > 0, "ok={ok} shed={shed}");
     let metrics = proxy.metrics().await;
     assert_eq!(
-        metric(
-            &metrics,
-            "proxy_rejected_total{reason=\"global_overload\"}"
-        ) as usize,
+        metric(&metrics, "proxy_rejected_total{reason=\"global_overload\"}") as usize,
         shed
     );
     assert_eq!(metric(&metrics, "proxy_inflight_requests"), 0.0);

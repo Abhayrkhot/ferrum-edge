@@ -9,7 +9,7 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Host (exact and wildcard), segment-aware path-prefix and header route matching
 - [x] Per-route rate limits, prefix strip/rewrite, timeouts and Host preservation
 - [x] Validated atomic reload on SIGHUP and `POST /_proxy/reload`, preserving backend state
-- [ ] Service discovery (DNS SRV or Kubernetes EndpointSlices) feeding pools
+- [x] Service discovery (DNS A/AAAA and RFC 2782 SRV) feeding pools with TTL-clamped refreshes
 
 ## Resilience and overload control
 
@@ -19,8 +19,20 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Token-bucket (GCRA) limits by route, client IP and API key
 - [x] Closed/open/half-open circuit state with exponential cooldown and probe budgets
 - [x] Idempotent retry budgets with bounded replayable bodies and jittered backoff
+- [x] Budgeted speculative hedged requests (fixed or adaptive quantile delay)
+- [x] Autonomous shadow canary mirroring with live status/latency drift halting
+- [x] Lock-free Peak-EWMA load balancing (`ewma_decay_ms`)
+- [x] Global and per-route request body byte caps (`max_request_body_bytes` -> `413 Payload Too Large`)
 - [ ] Per-route retry policies
 - [ ] Outlier ejection by latency, not only by failures
+
+## Security, compression and caching
+
+- [x] HAProxy PROXY protocol v1/v2 downstream header parsing
+- [x] Global and per-route IP/CIDR allow/deny ACLs
+- [x] Route-level JWT authentication (`HS*`/`RS*`/`ES*`) with dynamic `jwks_url` key rotation and claim-to-header mapping
+- [x] Route-level CORS preflight handling, custom request/response header rules, and constant-time Admin Bearer auth
+- [x] Streaming response compression (`zstd`, `br`, `gzip`) and 16-shard byte-bounded HTTP response cache (`Vary`, `ETag` `304`, `POST /_proxy/cache/purge`)
 
 ## Observability
 
@@ -28,7 +40,7 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Liveness and draining-aware readiness endpoints
 - [x] Labeled status counters, latency histograms, retry/queue/rejection counters
 - [x] W3C trace-context propagation with per-hop span ids in access logs
-- [ ] OTLP span export
+- [x] Non-blocking batched OTLP/HTTP trace span export and full gRPC trailer awareness (`grpc_unavailable` retries)
 
 ## Transport
 
@@ -36,8 +48,8 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] HTTPS upstreams with custom CAs and mutual TLS
 - [x] HTTP/2 downstream (h2c and TLS) and upstream (h2c and TLS)
 - [x] WebSocket-style upgrades, SSE streaming and client-disconnect cancellation tests
-- [ ] WebSocket over HTTP/2 (RFC 8441)
-- [ ] HTTP/3
+- [x] WebSocket over HTTP/2 (RFC 8441 Extended CONNECT bridged to HTTP/1.1 or HTTP/2 backends)
+- [x] HTTP/3 over QUIC (`quinn` + `h3`, `Alt-Svc` advertisement, hot-reloadable TLS 1.3 certs)
 
 ## Performance evidence
 
@@ -46,4 +58,4 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Direct, bare-hyper, nginx and pooling-ablation baselines
 - [x] Automated median and range report ([bench/summarize.py](bench/summarize.py))
 - [x] CPU per request, memory, flamegraph (`profiling` feature) and connection counts
-- [ ] Custom upstream connection pool driven from the request task (next throughput lever)
+- [x] Custom upstream connection pool driven directly from the request task (`src/client.rs`)

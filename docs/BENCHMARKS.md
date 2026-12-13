@@ -90,7 +90,7 @@ so it stays an opt-in feature.
 
 **Failure injection** (5,000 req/s; one of three backends fails for 15 s):
 
-| fault | no health checks, no breaker, no retries | + active health checks | + passive circuit breaker | The proxy defaults + timeout retries | nginx (defaults) |
+| fault | no health checks, no breaker, no retries | + active health checks | + passive circuit breaker | defaults + timeout retries | nginx (defaults) |
 |---|---:|---:|---:|---:|---:|
 | crash (SIGKILL) | 88.882% | 98.611% | 99.998% | **100% (0 failed)** | 100% (0 failed) |
 | hang (SIGSTOP) | 89.065% | 98.414% | 99.772% | **100% (0 failed)** | 100% (0 failed) |
@@ -120,7 +120,7 @@ balanced on its own connection counts, whereas the proxy shares counts across th
 5,600-5,700 req/s, the upstream's real capacity), but without admission control the backlog grows
 for the whole run and every request waits: p50 10.1 s and p99 20.1 s, for the proxy without limits
 and for nginx alike. With a pool limit matching the upstream's 64 worker slots and a 20 ms queue,
-The proxy answers the excess 41.5% immediately with 503 and `Retry-After`, and admitted requests
+the proxy answers the excess 41.5% immediately with 503 and `Retry-After`, and admitted requests
 keep a 25.0 ms p99.
 
 **Reload under load**: 157 configuration reloads (alternating policy, weights and routes) in 40 s
@@ -151,7 +151,7 @@ it to be quiet, but treat differences under about 5% as noise.
 |---|---:|---:|---:|---:|---:|---:|
 | direct | 467,756 | 387,347-492,040 | 216% |  |  | 5 |
 | hyper-forward | 164,555 | 102,424-187,261 | 76% | 23.7 us | 19.3 MiB | 5 |
-| The proxy | 152,656 | 131,761-160,027 | 70% | 26.0 us | 29.3 MiB | 5 |
+| proxy | 152,656 | 131,761-160,027 | 70% | 26.0 us | 29.3 MiB | 5 |
 | proxy-mimalloc | 153,091 | 132,184-153,688 | 71% | 25.9 us | 42.9 MiB | 5 |
 | nginx | 216,917 | 193,706-217,456 |  | 18.3 us | 116.9 MiB | 5 |
 
@@ -161,7 +161,7 @@ it to be quiet, but treat differences under about 5% as noise.
 |---|---:|---:|---:|---:|---:|---:|
 | direct | 432,787 | 338,604-462,438 | 225% |  |  | 5 |
 | hyper-forward | 153,524 | 130,896-170,732 | 80% | 25.5 us | 19.4 MiB | 5 |
-| The proxy | 140,188 | 103,103-141,984 | 73% | 28.1 us | 29.8 MiB | 5 |
+| proxy | 140,188 | 103,103-141,984 | 73% | 28.1 us | 29.8 MiB | 5 |
 | proxy-mimalloc | 138,155 | 115,226-150,715 | 72% | 28.6 us | 42.1 MiB | 5 |
 | nginx | 192,008 | 176,399-210,868 |  | 19.7 us | 116.9 MiB | 5 |
 | proxy-access-log | 121,564 | 109,078-124,661 | 63% | 30.1 us | 32.0 MiB | 5 |
@@ -173,7 +173,7 @@ it to be quiet, but treat differences under about 5% as noise.
 |---|---:|---:|---:|---:|---:|---:|
 | direct | 322,769 | 284,687-374,847 | 243% |  |  | 5 |
 | hyper-forward | 125,220 | 118,863-134,486 | 94% | 31.5 us | 29.4 MiB | 5 |
-| The proxy | 112,434 | 107,309-120,214 | 85% | 35.2 us | 39.4 MiB | 5 |
+| proxy | 112,434 | 107,309-120,214 | 85% | 35.2 us | 39.4 MiB | 5 |
 | proxy-mimalloc | 108,731 | 70,699-118,632 | 82% | 35.6 us | 53.0 MiB | 5 |
 | nginx | 132,833 | 126,853-150,304 |  | 28.9 us | 117.0 MiB | 5 |
 
@@ -183,7 +183,7 @@ it to be quiet, but treat differences under about 5% as noise.
 |---|---:|---:|---:|---:|---:|---:|
 | direct | 53,088 | 44,590-59,353 | 479% |  |  | 5 |
 | hyper-forward | 23,951 | 19,734-25,502 | 216% | 165.9 us | 109.2 MiB | 5 |
-| The proxy | 23,361 | 22,780-24,371 | 211% | 168.8 us | 123.2 MiB | 5 |
+| proxy | 23,361 | 22,780-24,371 | 211% | 168.8 us | 123.2 MiB | 5 |
 | proxy-mimalloc | 22,916 | 21,739-24,484 | 207% | 173.0 us | 180.8 MiB | 5 |
 | nginx | 11,072 | 10,883-12,300 |  | 358.2 us | 120.6 MiB | 5 |
 
@@ -195,7 +195,7 @@ it to be quiet, but treat differences under about 5% as noise.
 |---|---:|---:|---:|---:|---:|---:|
 | direct | 0.93 ms | 1.54 ms | 2.02 ms | 2.69 ms | 3.78 ms | 5 |
 | hyper-forward | 1.08 ms | 1.76 ms | 2.63 ms | 5.75 ms | 7.09 ms | 5 |
-| The proxy | 1.11 ms | 1.82 ms | 2.62 ms | 4.51 ms | 6.35 ms | 5 |
+| proxy | 1.11 ms | 1.82 ms | 2.62 ms | 4.51 ms | 6.35 ms | 5 |
 | proxy-mimalloc | 1.06 ms | 1.77 ms | 2.47 ms | 4.21 ms | 6.53 ms | 5 |
 | nginx | 1.00 ms | 1.67 ms | 2.26 ms | 3.62 ms | 4.97 ms | 5 |
 
@@ -205,7 +205,7 @@ it to be quiet, but treat differences under about 5% as noise.
 |---|---:|---:|---:|---:|---:|---:|
 | direct | 0.93 ms | 1.53 ms | 2.02 ms | 3.13 ms | 4.93 ms | 5 |
 | hyper-forward | 1.10 ms | 1.84 ms | 3.35 ms | 6.04 ms | 8.68 ms | 5 |
-| The proxy | 1.14 ms | 1.91 ms | 2.87 ms | 5.11 ms | 6.51 ms | 5 |
+| proxy | 1.14 ms | 1.91 ms | 2.87 ms | 5.11 ms | 6.51 ms | 5 |
 | proxy-mimalloc | 1.15 ms | 1.92 ms | 2.91 ms | 5.99 ms | 8.30 ms | 5 |
 | nginx | 1.01 ms | 1.68 ms | 2.53 ms | 5.80 ms | 8.24 ms | 5 |
 

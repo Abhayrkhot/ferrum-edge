@@ -59,3 +59,40 @@ groups:
         labels: { severity: ticket }
         annotations:
           summary: "Access-log lines are being dropped; the log sink cannot keep up"
+
+      - alert: ProxyServiceDiscoveryFailing
+        expr: increase(proxy_pool_discovery_refreshes_total{result="failure"}[5m]) > 2
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "DNS service discovery failed repeatedly for pool {{ $labels.pool }}"
+
+      - alert: ProxyOtelExportDegraded
+        expr: rate(proxy_otel_export_errors_total[5m]) > 0 or rate(proxy_otel_spans_total{state="dropped"}[5m]) > 5
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "OTLP trace export is failing or dropping spans"
+
+      - alert: ProxyGrpcServerErrors
+        expr: |
+          sum(rate(proxy_grpc_responses_total{code=~"2|4|13|14|15"}[5m]))
+            / clamp_min(sum(rate(proxy_grpc_responses_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "More than 5% of gRPC responses returned server errors (codes 2/4/13/14/15)"
+
+      - alert: ProxyJwksRefreshFailing
+        expr: increase(proxy_jwks_refreshes_total{result="failure"}[10m]) > 1
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "JWKS key-set refresh is failing for route {{ $labels.route }}"
+
+      - alert: ProxySecurityOrProtocolRejections
+        expr: rate(proxy_protocol_errors_total[5m]) > 1 or sum by (reason) (rate(proxy_rejected_total{reason=~"unauthorized|forbidden|payload_too_large"}[5m])) > 5
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Elevated edge rejections or PROXY protocol failures ({{ $labels.reason }})"

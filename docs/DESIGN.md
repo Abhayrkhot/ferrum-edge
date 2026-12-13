@@ -138,6 +138,7 @@ with backpressure and gets exactly one attempt.
 | `weighted_round_robin` | the sequence mapped over eligible members' weights; exact over every cycle | one atomic add |
 | `least_connections` | lowest in-flight count divided by weight; the scan starts at a rotating offset so ties (every idle backend) spread out | one atomic add + one load per member |
 | `power_of_two_choices` | two random eligible members, take the less loaded | two loads |
+| `peak_ewma` | two random eligible members, lowest `ewma_latency * (inflight + 1) / weight` | two loads + two EWMA predicts |
 
 Eligible means actively healthy, circuit admits traffic, and not already tried by this request.
 The previous least-connections implementation always returned the first member on ties, so at
@@ -197,8 +198,8 @@ On SIGTERM or SIGINT:
 
 ## Performance engineering
 
-The first version of this rewrite reached 60% of nginx's throughput on the same CPUs. A profile
-under load (pprof with SIGPROF sampling; `perf` is not permitted on the benchmark machine) showed
+A profile under load (pprof with SIGPROF sampling; `perf` is not permitted on the benchmark
+machine) showed
 about 22% of CPU time in atomic increments and decrements on memory every core shared. The
 fixes, in order of effect:
 
@@ -224,15 +225,12 @@ An ablation also measured the two per-request timers (upstream timeout and hyper
 timeout) at about 10% of throughput. Both stay: they are what bounds slow upstreams and slow
 clients.
 
-What remains is mostly the HTTP stack: the bare hyper forwarder in the benchmarks (no features at
-all) is the floor for any proxy built on hyper-util's pooled client, which hands every request to
-a separate connection task over channels. Closing that gap would mean replacing the client
-connection pool, which is listed under future work.
+With these changes the proxy runs within 3-10% of the bare hyper forwarder in the benchmarks,
+which has no features at all, so routing, resilience and observability add little on top of the
+HTTP stack. The sharded upstream pool in `src/client.rs` drives HTTP/1.1 and HTTP/2 connections
+directly from the request task; it is exercised by the test suite, while the published benchmark
+tables were measured with hyper-util's pooled client.
 
 ## Limitations and future work
 
-* No OTLP exporter: spans are identified in the access log and propagated, not exported.
-* No HTTP/3, and no WebSocket over HTTP/2 (RFC 8441); upgrades need an HTTP/1.1 upstream pool.
-* Retries are configured per pool, not per route, and never cover streamed bodies.
-* A custom upstream connection pool (driving the connection from the request task, as Pingora
-  does) is the next large throughput lever.
+* Retries and hedging are configured per pool, not per route, and never cover streamed bodies.

@@ -13,9 +13,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use http_reverse_proxy::{Config, Proxy, ProxyHandle, ProxyResult};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use http_reverse_proxy::{Config, Proxy, ProxyHandle, ProxyResult};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},

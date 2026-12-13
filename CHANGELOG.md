@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- HTTP/3 downstream listener over QUIC (`quinn` + `h3` + `h3-quinn`) sharing the full data-plane
+  pipeline, advertising `Alt-Svc: h3` on TLS TCP responses, with hot-reloadable QUIC certificates.
+- WebSocket over HTTP/2 (`RFC 8441` Extended `CONNECT` via `enable_connect_protocol`), bridging H2
+  tunnels seamlessly to HTTP/1.1 (`101`) or HTTP/2 (`200`) backends.
+- Dynamic DNS service discovery (`hickory-resolver`) for `A`, `AAAA`, and `RFC 2782 SRV` records with
+  TTL clamping, static fallback, and state-preserving atomic pool updates.
+- Full gRPC status awareness (headers-only & HTTP/2 trailing `grpc-status` inspection,
+  `proxy_grpc_responses_total`, passive breaker feedback, and `RetryOn::GrpcUnavailable`) plus
+  a non-blocking batched OTLP/HTTP JSON trace exporter (`[telemetry]`).
+- Edge L7 security and transport features: HAProxy PROXY protocol v1/v2 parser, global/route
+  IP/CIDR ACLs (`ipnet`), route-level JWT verification (`HS*`/`RS*`/`ES*` + dynamic `jwks_url`
+  key rotation & `kid`-miss singleflight refresh) with `claims_to_headers`, CORS preflight &
+  response policies, request/response header transforms, `max_request_body_bytes` (`413 Payload Too
+  Large`), and constant-time Bearer auth for the admin API.
+- Streaming response compression (`zstd`, `br`, `gzip` with `Accept-Encoding` `q=` negotiation) and a
+  16-shard byte-bounded canonical HTTP response cache (`Cache-Control`, `Vary`, `ETag` `304`, and
+  `POST /_proxy/cache/purge`).
+- Custom direct-drive upstream connection pool (`hyper::client::conn::{http1, http2}`) with a
+  16-way thread-sharded HTTP/1.1 LIFO idle ring, `ArcSwapOption` HTTP/2 multiplexing and
+  `protocol = "adaptive"` (TLS ALPN negotiation with automatic HTTP/1.1 fallback for upgrades).
+- Lock-free `peak_ewma` load-balancing policy (`ewma_decay_ms`, instant spike reaction and
+  gradual recovery) with `proxy_backend_ewma_seconds` metric and `/_proxy/status` visibility.
+- Budgeted speculative hedged requests (`[hedging]` / `[pools.hedging]`) with fixed or adaptive
+  quantile delays, racing idempotent requests across distinct backends and cancelling slower legs.
+- Autonomous canary gatekeeper (`[routes.shadow]`): sampled non-blocking traffic mirroring,
+  live status/latency drift comparison, automatic self-halting on regression, Prometheus metrics
+  and `POST /_proxy/shadow/reset` admin control.
+
+### Fixed
+
+- Upstream TLS certificates and CA bundles (`[pools.upstream_tls]`) are now fingerprinted on
+  reload so rotated files on disk trigger client pool reconstruction.
+- Conflicting `Content-Length` headers are rejected before replay buffering, and replayable body
+  reads are strictly bounded with `http_body_util::Limited`.
+- `Breaker::admit` resets `probes_inflight` before publishing `HALF_OPEN` state.
+- `config::resolve` now validates `health_check_path` as a URI `PathAndQuery` and bounds
+  `requests_per_second` to `[1e-6, 1e9]` to prevent GCRA nanosecond overflow.
+- Cross-platform `accept()` resource exhaustion errnos for Linux, macOS/BSD and Windows, plus
+  TOML path escaping in TLS integration tests on Windows.
+
 ## 0.2.0
 
 Rewrite of the proxy core into modules; crate and binary `http-reverse-proxy`.

@@ -8,23 +8,45 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use http::{Method, Request, Response, StatusCode, header::CONTENT_TYPE};
+use http::{
+    Method, Request, Response, StatusCode,
+    header::{CONTENT_TYPE, WWW_AUTHENTICATE},
+};
 use hyper::body::Incoming;
 use serde_json::json;
 
 use crate::{
     body::{ProxyBody, full},
-    metrics::{self, Outcome, Reject, RetryReason, escape_label, family},
+    compress::Encoding,
+    metrics::{self, CacheOutcome, Outcome, Reject, RetryReason, escape_label, family},
     runtime::Shared,
+    security,
 };
 
 pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<ProxyBody> {
+    let snapshot = shared.snapshot.load();
+    let is_probe = matches!(
+        (req.method(), req.uri().path()),
+        (&Method::GET, "/_proxy/live") | (&Method::GET, "/_proxy/ready")
+    );
+    if let Some(token) = &snapshot.global.admin_bearer_token
+        && !(is_probe && snapshot.global.admin_public_probes)
+        && !security::verify_admin_bearer(token, req.headers())
+    {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(WWW_AUTHENTICATE, "Bearer realm=\"proxy-admin\"")
+            .body(full("unauthorized\n"))
+            .expect("static response parts are valid");
+    }
+
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/_proxy/live") => text(StatusCode::OK, "live\n"),
         (&Method::GET, "/_proxy/ready") => {
             if shared.is_draining() {
                 text(StatusCode::SERVICE_UNAVAILABLE, "draining\n")
-            } else if shared.snapshot.load().any_available(shared.clock.now_ms()) {
+            } else if snapshot.any_available(shared.clock.now_ms()) {
                 text(StatusCode::OK, "ready\n")
             } else {
                 text(StatusCode::SERVICE_UNAVAILABLE, "no available upstreams\n")
@@ -42,6 +64,45 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
                 json!({ "error": error.to_string(), "generation": shared.generation() }),
             ),
         },
+        (&Method::POST, "/_proxy/cache/purge") => match &snapshot.cache {
+            Some(cache) => {
+                let evicted = cache.entry_count();
+                cache.clear();
+                json_response(StatusCode::OK, json!({ "purged_entries": evicted }))
+            }
+            None => json_response(
+                StatusCode::OK,
+                json!({ "purged_entries": 0, "cache_enabled": false }),
+            ),
+        },
+        (&Method::POST, path)
+            if path == "/_proxy/shadow/reset"
+                || path.starts_with("/_proxy/shadow/") && path.ends_with("/reset") =>
+        {
+            let target = path
+                .strip_prefix("/_proxy/shadow/")
+                .and_then(|rest| rest.strip_suffix("/reset"))
+                .filter(|name| !name.is_empty());
+            let snapshot = shared.snapshot.load();
+            let mut reset_routes = Vec::new();
+            for route in &snapshot.routes {
+                if let Some(shadow) = &route.shadow
+                    && target.is_none_or(|name| name == &*route.name)
+                {
+                    shadow.state.reset();
+                    reset_routes.push(route.name.as_ref());
+                }
+            }
+            if let Some(name) = target
+                && reset_routes.is_empty()
+            {
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("shadow route {name} not found") }),
+                );
+            }
+            json_response(StatusCode::OK, json!({ "reset": reset_routes }))
+        }
         _ => text(StatusCode::NOT_FOUND, "not found\n"),
     }
 }
@@ -81,6 +142,7 @@ fn status(shared: &Shared) -> serde_json::Value {
                         "available": backend.is_available(now_ms, &pool.settings),
                         "breaker": format!("{:?}", backend.breaker.state(now_ms)).to_lowercase(),
                         "active_requests": backend.active.load(Ordering::Relaxed),
+                        "ewma_ms": backend.ewma.predict_us(now_ms, pool.settings.ewma_decay) as f64 / 1e3,
                         "requests": backend.metrics.total(),
                         "failures": backend.metrics.failures(),
                     })
@@ -96,13 +158,36 @@ fn status(shared: &Shared) -> serde_json::Value {
     let routes: Vec<_> = snapshot
         .routes
         .iter()
-        .map(|route| json!({ "name": &*route.name, "pool": &*route.pool.name }))
+        .map(|route| {
+            let mut entry = json!({ "name": &*route.name, "pool": &*route.pool.name });
+            if let Some(shadow) = &route.shadow {
+                entry["shadow"] = json!({
+                    "pool": &*shadow.pool.name,
+                    "sample_rate": shadow.spec.sample_rate,
+                    "halted": shadow.state.is_halted(),
+                    "halt_reason": shadow.state.halt_reason(),
+                    "comparisons": shadow.state.comparisons.load(Ordering::Relaxed),
+                    "status_mismatches": shadow.state.status_mismatches.load(Ordering::Relaxed),
+                    "shadow_5xx": shadow.state.shadow_5xx.load(Ordering::Relaxed),
+                    "primary_5xx": shadow.state.primary_5xx.load(Ordering::Relaxed),
+                    "drift_score": shadow.state.drift_score(),
+                });
+            }
+            entry
+        })
         .collect();
+    let h3_port = snapshot.h3_port.load(Ordering::Relaxed);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "generation": snapshot.generation,
         "draining": shared.is_draining(),
         "inflight_requests": shared.metrics.inflight.load(Ordering::Relaxed),
+        "http3_port": (h3_port != 0).then_some(h3_port),
+        "cache": snapshot.cache.as_ref().map(|c| json!({
+            "entries": c.entry_count(),
+            "used_bytes": c.used_bytes(),
+            "max_bytes": c.spec.max_bytes,
+        })),
         "pools": pools,
         "routes": routes,
     })
@@ -346,6 +431,29 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
     );
     pool_counter(
         &mut out,
+        "proxy_pool_hedges_total",
+        "Speculative hedged legs launched.",
+        &|pool| pool.state.metrics.hedges.load(Ordering::Relaxed),
+    );
+    pool_counter(
+        &mut out,
+        "proxy_pool_hedge_wins_total",
+        "Requests where a hedged leg beat the original attempt.",
+        &|pool| pool.state.metrics.hedge_wins.load(Ordering::Relaxed),
+    );
+    pool_counter(
+        &mut out,
+        "proxy_pool_hedge_budget_exhausted_total",
+        "Hedged legs skipped because the retry/hedge budget was spent.",
+        &|pool| {
+            pool.state
+                .metrics
+                .hedge_budget_exhausted
+                .load(Ordering::Relaxed)
+        },
+    );
+    pool_counter(
+        &mut out,
         "proxy_pool_no_healthy_backend_total",
         "Requests that found no available backend.",
         &|pool| {
@@ -450,6 +558,104 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
     );
     family(
         &mut out,
+        "proxy_backend_ewma_seconds",
+        "gauge",
+        "Peak-EWMA latency estimate in seconds.",
+    );
+    for pool in &snapshot.pools {
+        for member in &pool.members {
+            let secs = member
+                .backend
+                .ewma
+                .predict_us(now_ms, pool.settings.ewma_decay) as f64
+                / 1e6;
+            let _ = writeln!(
+                out,
+                "proxy_backend_ewma_seconds{{pool=\"{}\",backend=\"{}\"}} {secs:.6}",
+                escape_label(&pool.name),
+                escape_label(member.backend.url),
+            );
+        }
+    }
+    family(
+        &mut out,
+        "proxy_shadow_requests_total",
+        "counter",
+        "Mirrored shadow requests by route, pool and outcome.",
+    );
+    for route in &snapshot.routes {
+        if let Some(shadow) = &route.shadow {
+            let rname = escape_label(&route.name);
+            let pname = escape_label(&shadow.pool.name);
+            for (result, count) in [
+                ("ok", shadow.state.sent_ok.load(Ordering::Relaxed)),
+                ("error", shadow.state.sent_error.load(Ordering::Relaxed)),
+                ("timeout", shadow.state.sent_timeout.load(Ordering::Relaxed)),
+                ("dropped", shadow.state.dropped.load(Ordering::Relaxed)),
+                (
+                    "halted",
+                    shadow.state.halted_skipped.load(Ordering::Relaxed),
+                ),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "proxy_shadow_requests_total{{route=\"{rname}\",pool=\"{pname}\",result=\"{result}\"}} {count}",
+                );
+            }
+        }
+    }
+    family(
+        &mut out,
+        "proxy_shadow_drift_total",
+        "counter",
+        "Observed primary vs shadow comparison drifts by route and kind.",
+    );
+    for route in &snapshot.routes {
+        if let Some(shadow) = &route.shadow {
+            let rname = escape_label(&route.name);
+            for (kind, count) in [
+                (
+                    "status_code",
+                    shadow.state.status_mismatches.load(Ordering::Relaxed),
+                ),
+                (
+                    "status_class",
+                    shadow.state.status_class_mismatches.load(Ordering::Relaxed),
+                ),
+                (
+                    "shadow_5xx",
+                    shadow.state.shadow_5xx.load(Ordering::Relaxed),
+                ),
+                (
+                    "latency_spike",
+                    shadow.state.latency_spikes.load(Ordering::Relaxed),
+                ),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "proxy_shadow_drift_total{{route=\"{rname}\",kind=\"{kind}\"}} {count}",
+                );
+            }
+        }
+    }
+    family(
+        &mut out,
+        "proxy_shadow_halted",
+        "gauge",
+        "1 when the route's autonomous canary gatekeeper has halted shadow mirroring.",
+    );
+    for route in &snapshot.routes {
+        if let Some(shadow) = &route.shadow {
+            let _ = writeln!(
+                out,
+                "proxy_shadow_halted{{route=\"{}\"}} {}",
+                escape_label(&route.name),
+                u8::from(shadow.state.is_halted()),
+            );
+        }
+    }
+    family(
+        &mut out,
         "proxy_backend_requests_total",
         "counter",
         "Upstream attempts by outcome.",
@@ -503,6 +709,206 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
             "Open file descriptors.",
         );
         let _ = writeln!(out, "process_open_fds {fds}");
+    }
+
+    family(
+        &mut out,
+        "proxy_http3_connections_total",
+        "counter",
+        "QUIC / HTTP/3 connections established.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_http3_connections_total {}",
+        m.http3_connections_total.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_http3_requests_total",
+        "counter",
+        "Requests served over HTTP/3.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_http3_requests_total {}",
+        m.http3_requests_total.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_h2_connect_websockets_total",
+        "counter",
+        "HTTP/2 Extended CONNECT (RFC 8441) WebSocket upgrades tunneled.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_h2_connect_websockets_total {}",
+        m.h2_connect_ws_total.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_protocol_errors_total",
+        "counter",
+        "Downstream connections closed due to invalid or timed-out PROXY protocol headers.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_protocol_errors_total {}",
+        m.proxy_protocol_errors.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_compressed_responses_total",
+        "counter",
+        "Responses compressed on the fly by encoding.",
+    );
+    for (enc, label) in Encoding::ALL {
+        let _ = writeln!(
+            out,
+            "proxy_compressed_responses_total{{encoding=\"{label}\"}} {}",
+            m.compressed_responses.get(enc as usize)
+        );
+    }
+    family(
+        &mut out,
+        "proxy_cache_requests_total",
+        "counter",
+        "Response cache lookup outcomes.",
+    );
+    for (outcome, label) in CacheOutcome::ALL {
+        let _ = writeln!(
+            out,
+            "proxy_cache_requests_total{{outcome=\"{label}\"}} {}",
+            m.cache_outcomes.get(outcome as usize)
+        );
+    }
+    family(
+        &mut out,
+        "proxy_cache_entries",
+        "gauge",
+        "Currently stored entries in the response cache.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_cache_entries {}",
+        snapshot.cache.as_ref().map_or(0, |c| c.entry_count())
+    );
+    family(
+        &mut out,
+        "proxy_cache_used_bytes",
+        "gauge",
+        "Bytes occupied by entries in the response cache.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_cache_used_bytes {}",
+        snapshot.cache.as_ref().map_or(0, |c| c.used_bytes())
+    );
+    family(
+        &mut out,
+        "proxy_cache_evictions_total",
+        "counter",
+        "Cache entries evicted due to byte capacity limits.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_cache_evictions_total {}",
+        m.cache_evictions.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_grpc_responses_total",
+        "counter",
+        "Observed gRPC responses by numeric grpc-status code.",
+    );
+    for code in 0u8..=16u8 {
+        let count = m.grpc_responses.get(usize::from(code));
+        if count > 0 || code == 0 || code == 14 {
+            let _ = writeln!(out, "proxy_grpc_responses_total{{code=\"{code}\"}} {count}");
+        }
+    }
+    family(
+        &mut out,
+        "proxy_pool_discovery_refreshes_total",
+        "counter",
+        "DNS service discovery refreshes by pool and result.",
+    );
+    for pool in &snapshot.pools {
+        if pool.discovery.is_some() {
+            let name = escape_label(&pool.name);
+            let _ = writeln!(
+                out,
+                "proxy_pool_discovery_refreshes_total{{pool=\"{name}\",result=\"success\"}} {}",
+                pool.state
+                    .metrics
+                    .discovery_refreshes_ok
+                    .load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "proxy_pool_discovery_refreshes_total{{pool=\"{name}\",result=\"failure\"}} {}",
+                pool.state
+                    .metrics
+                    .discovery_refreshes_failed
+                    .load(Ordering::Relaxed)
+            );
+        }
+    }
+    family(
+        &mut out,
+        "proxy_otel_spans_total",
+        "counter",
+        "OTLP trace spans by pipeline state.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_otel_spans_total{{state=\"queued\"}} {}",
+        m.otel_spans_queued.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "proxy_otel_spans_total{{state=\"exported\"}} {}",
+        m.otel_spans_exported.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "proxy_otel_spans_total{{state=\"dropped\"}} {}",
+        m.otel_spans_dropped.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_otel_export_errors_total",
+        "counter",
+        "Failed OTLP HTTP trace export batch attempts.",
+    );
+    let _ = writeln!(
+        out,
+        "proxy_otel_export_errors_total {}",
+        m.otel_export_errors.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "proxy_jwks_refreshes_total",
+        "counter",
+        "Dynamic JWKS refreshes by route and result.",
+    );
+    for route in &snapshot.routes {
+        if route
+            .jwt
+            .as_ref()
+            .is_some_and(|jwt| jwt.jwks_provider().is_some())
+        {
+            let name = escape_label(&route.name);
+            let _ = writeln!(
+                out,
+                "proxy_jwks_refreshes_total{{route=\"{name}\",result=\"success\"}} {}",
+                route.metrics.jwks_refreshes_ok.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "proxy_jwks_refreshes_total{{route=\"{name}\",result=\"failure\"}} {}",
+                route.metrics.jwks_refreshes_failed.load(Ordering::Relaxed)
+            );
+        }
     }
     out
 }

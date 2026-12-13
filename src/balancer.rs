@@ -1,16 +1,72 @@
 //! Backend selection.
 //!
 //! Selection considers only backends that are actively healthy and whose circuit admits traffic,
-//! and skips backends a retry has already tried. All policies are lock-free: round robin uses an
-//! atomic sequence, weighted round robin maps that sequence over the healthy members' weights,
-//! least connections compares in-flight counts scaled by weight, and power of two choices samples
-//! two members at random and takes the less loaded one.
+//! and skips backends a retry or hedge has already tried. All policies are lock-free: round robin
+//! uses an atomic sequence, weighted round robin maps that sequence over the healthy members'
+//! weights, least connections compares in-flight counts scaled by weight, power of two choices
+//! samples two members at random and takes the less loaded one, and Peak-EWMA picks the lower
+//! `ewma_latency * (inflight + 1) / weight` cost across two random samples.
 
-use std::sync::atomic::Ordering;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use smallvec::SmallVec;
 
 use crate::{breaker::Ticket, config::Policy, runtime::Pool};
+
+/// Lock-free Peak-EWMA (Finagle/Linkerd style) latency estimator packed into one 64-bit atomic:
+/// upper 32 bits = timestamp in milliseconds, lower 32 bits = EWMA latency in microseconds.
+#[derive(Default)]
+pub(crate) struct PeakEwma {
+    packed: AtomicU64,
+}
+
+impl PeakEwma {
+    pub fn observe(&self, sample_us: u64, now_ms: u64, decay: Duration) {
+        let sample = sample_us.clamp(1, u64::from(u32::MAX)) as u32;
+        let stamp = now_ms as u32;
+        let tau_ms = (decay.as_secs_f64() * 1e3).max(1.0);
+        let mut current = self.packed.load(Ordering::Relaxed);
+        loop {
+            let prev_stamp = (current >> 32) as u32;
+            let prev_ewma = (current & 0xffff_ffff) as u32;
+            let next_ewma = if prev_ewma == 0 || sample >= prev_ewma {
+                sample
+            } else {
+                let dt_ms = f64::from(stamp.wrapping_sub(prev_stamp));
+                let weight = (-dt_ms / tau_ms).exp();
+                (weight * f64::from(prev_ewma) + (1.0 - weight) * f64::from(sample))
+                    .round()
+                    .clamp(1.0, f64::from(u32::MAX)) as u32
+            };
+            let next = (u64::from(stamp) << 32) | u64::from(next_ewma);
+            match self.packed.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn predict_us(&self, now_ms: u64, decay: Duration) -> u64 {
+        let current = self.packed.load(Ordering::Relaxed);
+        let prev_ewma = (current & 0xffff_ffff) as u32;
+        if prev_ewma == 0 {
+            return 0;
+        }
+        let prev_stamp = (current >> 32) as u32;
+        let dt_ms = f64::from((now_ms as u32).wrapping_sub(prev_stamp));
+        let tau_ms = (decay.as_secs_f64() * 1e3).max(1.0);
+        let weight = (-dt_ms / tau_ms).exp();
+        (f64::from(prev_ewma) * weight).round() as u64
+    }
+}
 
 pub(crate) struct Selection {
     pub index: usize,
@@ -39,7 +95,7 @@ impl Pool {
             if candidates.is_empty() {
                 return None;
             }
-            let index = self.pick(&candidates);
+            let index = self.pick(&candidates, now_ms);
             match self.members[index]
                 .backend
                 .breaker
@@ -53,7 +109,7 @@ impl Pool {
         None
     }
 
-    fn pick(&self, candidates: &[usize]) -> usize {
+    fn pick(&self, candidates: &[usize], now_ms: u64) -> usize {
         if candidates.len() == 1 {
             return candidates[0];
         }
@@ -89,13 +145,16 @@ impl Pool {
                 best
             }
             Policy::PowerOfTwoChoices => {
-                let first = fastrand::usize(..candidates.len());
-                let mut second = fastrand::usize(..candidates.len() - 1);
-                if second >= first {
-                    second += 1;
-                }
-                let (a, b) = (candidates[first], candidates[second]);
+                let (a, b) = sample_two(candidates);
                 if self.less_loaded(b, a) { b } else { a }
+            }
+            Policy::PeakEwma => {
+                let (a, b) = sample_two(candidates);
+                if self.less_ewma_cost(b, a, now_ms) {
+                    b
+                } else {
+                    a
+                }
             }
         }
     }
@@ -108,6 +167,30 @@ impl Pool {
         };
         load(a) * u128::from(self.members[b].weight) < load(b) * u128::from(self.members[a].weight)
     }
+
+    /// `ewma_a * (active_a + 1) / weight_a < ewma_b * (active_b + 1) / weight_b`, without division.
+    fn less_ewma_cost(&self, a: usize, b: usize, now_ms: u64) -> bool {
+        let cost = |index: usize| {
+            let member = &self.members[index];
+            let ewma = member
+                .backend
+                .ewma
+                .predict_us(now_ms, self.settings.ewma_decay)
+                .max(1) as u128;
+            let active = member.backend.active.load(Ordering::Relaxed) as u128 + 1;
+            ewma * active
+        };
+        cost(a) * u128::from(self.members[b].weight) < cost(b) * u128::from(self.members[a].weight)
+    }
+}
+
+fn sample_two(candidates: &[usize]) -> (usize, usize) {
+    let first = fastrand::usize(..candidates.len());
+    let mut second = fastrand::usize(..candidates.len() - 1);
+    if second >= first {
+        second += 1;
+    }
+    (candidates[first], candidates[second])
 }
 
 #[cfg(test)]
@@ -144,7 +227,9 @@ mod tests {
                 })
                 .collect(),
             settings: spec.settings.clone(),
-            client: build_client(&spec.settings.transport, false).unwrap(),
+            discovery: None,
+            client: build_client(&spec.settings.transport, false, &[]).unwrap(),
+            tls_fingerprint: Default::default(),
             state: Arc::new(PoolState::default()),
             limiter: None,
         }
@@ -239,6 +324,36 @@ mod tests {
             "only one probe while half-open"
         );
         let _ = Duration::ZERO;
+    }
+
+    #[test]
+    fn peak_ewma_jumps_on_spikes_and_decays_gradually() {
+        let ewma = PeakEwma::default();
+        let decay = Duration::from_secs(10);
+        assert_eq!(ewma.predict_us(0, decay), 0);
+        ewma.observe(1_000, 0, decay);
+        assert_eq!(ewma.predict_us(0, decay), 1_000);
+        // Latency spike jumps immediately.
+        ewma.observe(20_000, 100, decay);
+        assert_eq!(ewma.predict_us(100, decay), 20_000);
+        // Faster sample decays gradually rather than snapping down.
+        ewma.observe(1_000, 1_100, decay);
+        let after = ewma.predict_us(1_100, decay);
+        assert!(after > 10_000 && after < 20_000, "after={after}");
+        // Idle period decays prediction over time.
+        let idle = ewma.predict_us(21_100, decay);
+        assert!(idle < after / 2, "idle={idle} after={after}");
+    }
+
+    #[tokio::test]
+    async fn peak_ewma_prefers_the_faster_backend() {
+        let pool = pool("peak_ewma", &[1, 1]);
+        let decay = pool.settings.ewma_decay;
+        pool.members[0].backend.ewma.observe(100_000, 1_000, decay);
+        pool.members[1].backend.ewma.observe(1_000, 1_000, decay);
+        for _ in 0..20 {
+            assert_eq!(pool.select(&[], 1_000).unwrap().index, 1);
+        }
     }
 
     mod properties {

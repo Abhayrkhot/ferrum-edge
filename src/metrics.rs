@@ -20,7 +20,7 @@ const SHARDS: usize = 16;
 #[derive(Default)]
 struct Padded<T>(T);
 
-fn shard() -> usize {
+pub(crate) fn shard() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -115,6 +115,34 @@ impl Histogram {
         let _ = writeln!(out, "{name}_sum{braces} {sum}");
         let _ = writeln!(out, "{name}_count{braces} {count}");
     }
+
+    /// Estimates the `q`-th quantile in microseconds from bucket counts, or `None` if empty.
+    pub fn quantile_us(&self, q: f64) -> Option<u64> {
+        let mut counts = [0u64; BUCKETS + 1];
+        let mut total = 0u64;
+        for (idx, slot) in counts.iter_mut().enumerate() {
+            let v = self.0.get(idx);
+            *slot = v;
+            total += v;
+        }
+        if total == 0 {
+            return None;
+        }
+        let target = ((total as f64) * q).ceil().max(1.0) as u64;
+        let mut cumulative = 0u64;
+        for (idx, &count) in counts.iter().enumerate() {
+            cumulative += count;
+            if cumulative >= target {
+                return Some(
+                    LATENCY_BOUNDS_US
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(LATENCY_BOUNDS_US[BUCKETS - 1]),
+                );
+            }
+        }
+        Some(LATENCY_BOUNDS_US[BUCKETS - 1])
+    }
 }
 
 /// Responses by status class (1xx to 5xx).
@@ -135,6 +163,8 @@ impl StatusCounters {
 pub(crate) struct RouteMetrics {
     pub responses: StatusCounters,
     pub duration: Histogram,
+    pub jwks_refreshes_ok: AtomicU64,
+    pub jwks_refreshes_failed: AtomicU64,
 }
 
 /// Why a retry was attempted.
@@ -144,25 +174,32 @@ pub(crate) enum RetryReason {
     Reset = 1,
     Timeout = 2,
     GatewayError = 3,
+    GrpcUnavailable = 4,
 }
 
 impl RetryReason {
-    pub const ALL: [(Self, &'static str); 4] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::ConnectFailure, "connect_failure"),
         (Self::Reset, "reset"),
         (Self::Timeout, "timeout"),
         (Self::GatewayError, "gateway_error"),
+        (Self::GrpcUnavailable, "grpc_unavailable"),
     ];
 }
 
-/// Pool counters only move on failures, so plain atomics are enough.
+/// Pool counters only move on failures/hedges, so plain atomics are enough.
 #[derive(Default)]
 pub(crate) struct PoolMetrics {
-    pub retries: [AtomicU64; 4],
+    pub retries: [AtomicU64; 5],
     pub retry_budget_exhausted: AtomicU64,
+    pub hedges: AtomicU64,
+    pub hedge_wins: AtomicU64,
+    pub hedge_budget_exhausted: AtomicU64,
     pub no_healthy_backend: AtomicU64,
     pub queue_full: AtomicU64,
     pub queue_timeout: AtomicU64,
+    pub discovery_refreshes_ok: AtomicU64,
+    pub discovery_refreshes_failed: AtomicU64,
 }
 
 impl PoolMetrics {
@@ -226,10 +263,13 @@ pub(crate) enum Reject {
     NoRoute = 4,
     NoHealthyBackend = 5,
     BadRequest = 6,
+    Forbidden = 7,
+    Unauthorized = 8,
+    PayloadTooLarge = 9,
 }
 
 impl Reject {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 10] = [
         (Self::GlobalOverload, "global_overload"),
         (Self::PoolQueueFull, "pool_queue_full"),
         (Self::PoolQueueTimeout, "pool_queue_timeout"),
@@ -237,6 +277,27 @@ impl Reject {
         (Self::NoRoute, "no_route"),
         (Self::NoHealthyBackend, "no_healthy_backend"),
         (Self::BadRequest, "bad_request"),
+        (Self::Forbidden, "forbidden"),
+        (Self::Unauthorized, "unauthorized"),
+        (Self::PayloadTooLarge, "payload_too_large"),
+    ];
+}
+
+/// HTTP response cache decision counters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CacheOutcome {
+    Hit = 0,
+    Miss = 1,
+    Bypass = 2,
+    Revalidated = 3,
+}
+
+impl CacheOutcome {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Hit, "hit"),
+        (Self::Miss, "miss"),
+        (Self::Bypass, "bypass"),
+        (Self::Revalidated, "revalidated"),
     ];
 }
 
@@ -245,7 +306,7 @@ pub(crate) struct GlobalMetrics {
     pub requests: Counter,
     /// Admitted requests in flight. Also the global admission counter, so it must be exact.
     pub inflight: AtomicI64,
-    pub rejected: Sharded<7>,
+    pub rejected: Sharded<{ Reject::ALL.len() }>,
     pub connections_total: AtomicU64,
     pub connections_active: AtomicI64,
     pub tls_handshake_failures: AtomicU64,
@@ -254,11 +315,35 @@ pub(crate) struct GlobalMetrics {
     pub reloads_ok: AtomicU64,
     pub reloads_failed: AtomicU64,
     pub rate_limit_table_full: AtomicU64,
+    pub http3_connections_total: AtomicU64,
+    pub http3_requests_total: AtomicU64,
+    pub h2_connect_ws_total: AtomicU64,
+    pub proxy_protocol_errors: AtomicU64,
+    pub compressed_responses: Sharded<3>,
+    pub cache_outcomes: Sharded<4>,
+    pub cache_evictions: AtomicU64,
+    pub grpc_responses: Sharded<17>,
+    pub otel_spans_queued: AtomicU64,
+    pub otel_spans_exported: AtomicU64,
+    pub otel_spans_dropped: AtomicU64,
+    pub otel_export_errors: AtomicU64,
 }
 
 impl GlobalMetrics {
     pub fn reject(&self, reason: Reject) {
         self.rejected.inc(reason as usize);
+    }
+
+    #[inline]
+    pub fn cache(&self, outcome: CacheOutcome) {
+        self.cache_outcomes.inc(outcome as usize);
+    }
+
+    #[inline]
+    pub fn grpc_status(&self, code: u8) {
+        if let Some(slot) = usize::from(code).checked_sub(0).filter(|&idx| idx < 17) {
+            self.grpc_responses.inc(slot);
+        }
     }
 
     /// Admits a request if fewer than `max` are in flight.
@@ -396,5 +481,20 @@ mod tests {
     #[test]
     fn label_values_are_escaped() {
         assert_eq!(escape_label("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+    }
+
+    #[test]
+    fn histogram_quantile_estimates_percentiles() {
+        let histogram = Histogram::default();
+        assert_eq!(histogram.quantile_us(0.95), None);
+        for _ in 0..95 {
+            histogram.observe(Duration::from_millis(2));
+        }
+        for _ in 0..5 {
+            histogram.observe(Duration::from_millis(80));
+        }
+        assert_eq!(histogram.quantile_us(0.50), Some(2_500));
+        assert_eq!(histogram.quantile_us(0.95), Some(2_500));
+        assert_eq!(histogram.quantile_us(0.99), Some(100_000));
     }
 }

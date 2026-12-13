@@ -1,0 +1,93 @@
+# Enterprise configuration: HTTP/3, PROXY protocol, DNS SRV discovery,
+# JWT/CORS/ACL security policies, streaming compression, HTTP response cache, gRPC & OTLP.
+listen = "0.0.0.0:8443"
+admin_listen = "127.0.0.1:9090"
+http2 = true
+http3 = true                          # binds QUIC UDP/8443 alongside TLS TCP/8443
+proxy_protocol = true                 # parse HAProxy PROXY protocol v1/v2 headers
+admin_bearer_token = "replace-with-strong-admin-token"
+admin_public_probes = true            # allow /_proxy/live and /_proxy/ready without auth
+ip_allow = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.1/32"]
+ip_deny = ["10.99.0.0/16"]
+max_request_body_bytes = 10485760     # 10 MiB global body cap (413 on exceed)
+
+[tls]
+cert_file = "/etc/http-reverse-proxy/server.crt"
+key_file = "/etc/http-reverse-proxy/server.key"
+
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+service_name = "http-reverse-proxy-prod"
+sample_rate = 0.25
+batch_size = 128
+flush_interval_ms = 1000
+max_queue_size = 4096
+
+[compression]
+enabled = true
+min_bytes = 1024
+level = "default"                     # fastest | default | best
+
+[cache]
+enabled = true
+max_bytes = 67108864                  # 64 MiB sharded in-memory response cache
+max_entry_bytes = 1048576             # 1 MiB max cached body
+default_ttl_secs = 0                  # only cache explicit max-age / s-maxage unless overridden
+
+[[pools]]
+name = "api-srv"
+load_balancing = "peak_ewma"
+protocol = "adaptive"
+backends = [{ url = "http://127.0.0.1:9001" }]   # static fallback when DNS is unavailable
+discovery = { kind = "srv", target = "_http._tcp.api.internal", scheme = "http", min_ttl_secs = 5, max_ttl_secs = 120, fallback_to_static = true }
+
+[pools.hedging]
+enabled = true
+quantile = 0.95
+max_attempts = 2
+
+[[pools]]
+name = "grpc"
+protocol = "http2"
+load_balancing = "peak_ewma"
+backends = [{ url = "http://127.0.0.1:50051" }, { url = "http://127.0.0.1:50052" }]
+
+[pools.retry]
+attempts = 3
+on = ["connect_failure", "reset", "grpc_unavailable"]
+
+[[routes]]
+name = "grpc-api"
+path_prefix = "/pkg.Service"
+pool = "grpc"
+compression = { enabled = false }
+cache = { enabled = false }
+
+[[routes]]
+name = "public-api"
+path_prefix = "/api"
+pool = "api-srv"
+ip_allow = ["10.0.0.0/8", "127.0.0.1/32"]
+cache = { enabled = true, default_ttl_secs = 30 }
+
+[routes.cors]
+allow_origins = ["https://app.example.com"]
+allow_methods = ["GET", "POST", "OPTIONS"]
+allow_headers = ["Authorization", "Content-Type"]
+allow_credentials = true
+max_age_secs = 600
+
+[routes.jwt]
+algorithm = "HS256"
+secret = "replace-with-32-byte-hmac-signing-secret"
+issuers = ["https://auth.example.com"]
+audiences = ["proxy-api"]
+claims_to_headers = { sub = "x-user-id", role = "x-user-role" }
+
+[routes.request_headers]
+set = { "x-edge-proxy" = "http-reverse-proxy" }
+remove = ["x-internal-debug"]
+
+[routes.response_headers]
+set = { "strict-transport-security" = "max-age=31536000; includeSubDomains" }
+add = { "x-edge-cache-tier" = "edge-01" }

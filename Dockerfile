@@ -14,7 +14,7 @@ RUN cargo build --release --locked
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/http-reverse-proxy /usr/local/bin/http-reverse-proxy
 COPY proxy.example.toml /etc/http-reverse-proxy/proxy.toml
-EXPOSE 8080 9090
+EXPOSE 8080 8443/tcp 8443/udp 9090
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/http-reverse-proxy"]
 CMD ["--config", "/etc/http-reverse-proxy/proxy.toml"]

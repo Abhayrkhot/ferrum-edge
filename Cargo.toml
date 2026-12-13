@@ -1,9 +1,9 @@
 [package]
 name = "http-reverse-proxy"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Asynchronous HTTP reverse proxy with health-aware load balancing, circuit breaking, retry budgets, rate limiting and hot reload"
+description = "High-performance Rust HTTP/1.1, HTTP/2 & HTTP/3 reverse proxy with direct-drive adaptive pooling, Peak-EWMA, hedging, shadow canary gatekeeper, dynamic DNS/JWKS, gRPC/OTLP, L7 security, compression & caching"
 repository = "https://github.com/Abhayrkhot/http-reverse-proxy"
 readme = "README.md"
 default-run = "http-reverse-proxy"
@@ -17,16 +17,23 @@ path = "src/main.rs"
 
 [dependencies]
 arc-swap = "1"
+brotli = "9.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
+flate2 = "1.1"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+hickory-resolver = "0.26"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12", "logging"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
+ipnet = "2.12"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 pin-project-lite = "0.2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
 rlimit = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -42,6 +49,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 webpki-roots = "1"
+zstd = "0.14"
 pprof = { version = "0.15", default-features = false, features = ["flamegraph"], optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
@@ -55,6 +63,7 @@ profiling = ["dep:pprof"]
 
 [dev-dependencies]
 axum = "0.8"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12", "logging"] }
 proptest = "1"
 rcgen = "0.13"
 tokio-stream = "0.1"

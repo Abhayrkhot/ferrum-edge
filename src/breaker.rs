@@ -114,9 +114,9 @@ impl Breaker {
                     return None;
                 }
                 word = next(word, HALF_OPEN);
-                self.word.store(word, Ordering::Release);
                 self.probes_inflight.store(0, Ordering::Release);
                 slow.probe_successes = 0;
+                self.word.store(word, Ordering::Release);
             }
             _ => {}
         }

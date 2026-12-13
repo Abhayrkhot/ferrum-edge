@@ -65,8 +65,22 @@ pub enum ProxyError {
     InvalidRoute { route: String, reason: String },
     #[error("invalid retry policy: {reason}")]
     InvalidRetry { reason: String },
+    #[error("invalid hedging policy: {reason}")]
+    InvalidHedging { reason: String },
+    #[error("route {route} has an invalid shadow configuration: {reason}")]
+    InvalidShadow { route: String, reason: String },
     #[error("route {route} has an invalid rate limit: {reason}")]
     InvalidRateLimit { route: String, reason: String },
+    #[error("pool {pool} has an invalid service discovery configuration: {reason}")]
+    InvalidDiscovery { pool: String, reason: String },
+    #[error("invalid telemetry configuration: {reason}")]
+    InvalidTelemetry { reason: String },
+    #[error("invalid security configuration for {context}: {reason}")]
+    InvalidSecurity { context: String, reason: String },
+    #[error("invalid compression configuration: {reason}")]
+    InvalidCompression { reason: String },
+    #[error("invalid cache configuration: {reason}")]
+    InvalidCache { reason: String },
     #[error("TLS configuration for {context}: {reason}")]
     Tls { context: String, reason: String },
     #[error("setting {field} cannot change on reload; restart the proxy instead")]

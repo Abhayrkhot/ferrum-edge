@@ -93,7 +93,19 @@ pub(crate) enum UploadState {
     Sending,
     Sent,
     Failed,
+    PayloadTooLarge,
 }
+
+#[derive(Debug)]
+pub(crate) struct PayloadTooLargeError;
+
+impl std::fmt::Display for PayloadTooLargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request body exceeded max_request_body_bytes")
+    }
+}
+
+impl std::error::Error for PayloadTooLargeError {}
 
 /// How far a streamed request body has been handed to the upstream connection.
 pub(crate) struct UploadProgress {
@@ -115,6 +127,7 @@ impl UploadProgress {
         match self.state.load(Ordering::Acquire) {
             0 => UploadState::Sending,
             1 => UploadState::Sent,
+            3 => UploadState::PayloadTooLarge,
             _ => UploadState::Failed,
         }
     }
@@ -133,8 +146,13 @@ impl UploadProgress {
         self.notify.notify_waiters();
     }
 
-    fn finish(&self, state: UploadState) {
-        let value = if state == UploadState::Sent { 1 } else { 2 };
+    pub(crate) fn finish(&self, state: UploadState) {
+        let value = match state {
+            UploadState::Sending => 0,
+            UploadState::Sent => 1,
+            UploadState::Failed => 2,
+            UploadState::PayloadTooLarge => 3,
+        };
         if self
             .state
             .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
@@ -142,6 +160,67 @@ impl UploadProgress {
         {
             self.notify.notify_waiters();
         }
+    }
+}
+
+pin_project! {
+    /// Enforces a hard cumulative byte cap on a streamed request body.
+    pub(crate) struct BoundedBody<B> {
+        #[pin]
+        inner: B,
+        progress: Arc<UploadProgress>,
+        max_bytes: usize,
+        seen: usize,
+    }
+}
+
+impl<B> BoundedBody<B> {
+    pub fn new(inner: B, progress: Arc<UploadProgress>, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            progress,
+            max_bytes,
+            seen: 0,
+        }
+    }
+}
+
+impl<B> Body for BoundedBody<B>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        match ready!(this.inner.poll_frame(cx)) {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let next = this.seen.saturating_add(data.len());
+                    if next > *this.max_bytes {
+                        this.progress.finish(UploadState::PayloadTooLarge);
+                        return Poll::Ready(Some(Err(Box::new(PayloadTooLargeError))));
+                    }
+                    *this.seen = next;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Some(Err(err)) => Poll::Ready(Some(Err(err.into()))),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 

@@ -41,6 +41,12 @@ request.
 | `GET /_proxy/metrics` | Prometheus text format |
 | `GET /_proxy/status` | JSON: generation, pools, backends (health, circuit, in-flight, counts), routes |
 | `POST /_proxy/reload` | same as SIGHUP; 200 with the new generation, 422 with the error |
+| `POST /_proxy/shadow/reset` | reset halted shadow canary state across all shadow routes (or `POST /_proxy/shadow/<route>/reset` for one route) |
+| `POST /_proxy/cache/purge` | flush all entries from the HTTP response cache |
+
+When `admin_bearer_token` is set, endpoints require `Authorization: Bearer <token>` (compared in
+constant time); `/_proxy/live` and `/_proxy/ready` stay unauthenticated when
+`admin_public_probes = true` (default).
 
 ## Metrics
 
@@ -48,7 +54,7 @@ request.
 |---|---|---|
 | `proxy_requests_total` | counter | |
 | `proxy_inflight_requests`, `proxy_available_capacity` | gauge | |
-| `proxy_rejected_total` | counter | `reason`: `global_overload`, `pool_queue_full`, `pool_queue_timeout`, `rate_limited`, `no_route`, `no_healthy_backend`, `bad_request` |
+| `proxy_rejected_total` | counter | `reason`: `global_overload`, `pool_queue_full`, `pool_queue_timeout`, `rate_limited`, `no_route`, `no_healthy_backend`, `bad_request`, `forbidden`, `unauthorized`, `payload_too_large` |
 | `proxy_route_responses_total` | counter | `route`, `code` (`1xx`..`5xx`) |
 | `proxy_route_request_duration_seconds` | histogram | `route` (arrival to last body byte) |
 | `proxy_backend_requests_total` | counter | `pool`, `backend`, `outcome`: `success`, `http_5xx`, `connect_error`, `reset`, `timeout` |
@@ -56,12 +62,25 @@ request.
 | `proxy_backend_up` | gauge | 1 when passing active health checks |
 | `proxy_backend_available` | gauge | 1 when selectable (healthy and circuit admits) |
 | `proxy_backend_breaker_state` | gauge | 0 closed, 1 open, 2 half-open |
-| `proxy_backend_active_requests`, `proxy_backend_weight` | gauge | |
+| `proxy_backend_active_requests`, `proxy_backend_weight`, `proxy_backend_ewma_seconds` | gauge | |
 | `proxy_pool_retries_total` | counter | `pool`, `reason` |
 | `proxy_pool_retry_budget_exhausted_total` | counter | `pool` |
+| `proxy_pool_hedges_total`, `proxy_pool_hedge_wins_total`, `proxy_pool_hedge_budget_exhausted_total` | counter | `pool` |
+| `proxy_shadow_requests_total` | counter | `route`, `pool`, `result` |
+| `proxy_shadow_drift_total` | counter | `route`, `kind` |
+| `proxy_shadow_halted` | gauge | `route` |
 | `proxy_pool_no_healthy_backend_total`, `proxy_pool_queue_full_total`, `proxy_pool_queue_timeout_total` | counter | `pool` |
 | `proxy_pool_queue_depth`, `proxy_pool_available_slots` | gauge | `pool` |
 | `proxy_connections_active`, `proxy_connections_total` | gauge, counter | |
+| `proxy_http3_connections_total`, `proxy_http3_requests_total` | counter | |
+| `proxy_h2_connect_websockets_total`, `proxy_protocol_errors_total` | counter | |
+| `proxy_compressed_responses_total` | counter | `encoding`: `zstd`, `br`, `gzip` |
+| `proxy_cache_requests_total`, `proxy_cache_evictions_total` | counter | `outcome`: `hit`, `miss`, `bypass`, `revalidated` |
+| `proxy_cache_entries`, `proxy_cache_used_bytes` | gauge | |
+| `proxy_grpc_responses_total` | counter | `code` (`0`..`16`) |
+| `proxy_pool_discovery_refreshes_total` | counter | `pool`, `result` |
+| `proxy_jwks_refreshes_total` | counter | `route`, `result` |
+| `proxy_otel_spans_total`, `proxy_otel_export_errors_total` | counter | `state`: `queued`, `exported`, `dropped` |
 | `proxy_tls_handshake_failures_total` | counter | |
 | `proxy_upgrades_total`, `proxy_upgrades_active` | counter, gauge | |
 | `proxy_config_generation`, `proxy_config_reloads_total` | gauge, counter | `result` |
