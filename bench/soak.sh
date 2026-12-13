@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Soak: constant load for SOAK_MINUTES with proxy memory, file descriptors and connections
+# Soak: constant load for SOAK_SECONDS (default 20 minutes) with proxy memory, file descriptors and connections
 # sampled every 10 s, to show resource use is flat over time.
 source "$(dirname "$0")/lib.sh"
 
-SOAK_MINUTES=${SOAK_MINUTES:-20}
+SOAK_SECONDS=${SOAK_SECONDS:-1200}
 RATE=${RATE:-10000}
 OUT=${OUT:-$BENCH_DIR/results/soak}
 mkdir -p "$OUT"
@@ -33,7 +33,7 @@ taskset -c "$PROXY_CPUS" "$PROXY_BIN" --config "$WORK/f.toml" > /dev/null 2>&1 &
 PROXY_PID=$!
 PIDS+=("$!")
 wait_port "$PROXY_PORT"
-duration=$((SOAK_MINUTES * 60))
+duration=$SOAK_SECONDS
 taskset -c "$CLIENT_CPUS" "$TOOLS/bench-load" --url "http://$ADDR:$PROXY_PORT/payload" \
   --rate "$RATE" --duration "$duration" --connections 1024 --timeout-ms 3000 --threads 4 \
   --label "soak" --out "$OUT/load.json" 2>>"$OUT/load.log" &

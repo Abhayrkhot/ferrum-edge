@@ -10,6 +10,8 @@ set -euo pipefail
 BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$BENCH_DIR/.." && pwd)
 PROXY_BIN=${PROXY_BIN:-$REPO/target/release/http-reverse-proxy}
+# Same build with the mimalloc feature (bench/run_all.sh builds it); used as an extra contender.
+PROXY_BIN_MIMALLOC=${PROXY_BIN_MIMALLOC:-$REPO/target/release/proxy-mimalloc}
 TOOLS=${TOOLS:-$BENCH_DIR/tools/target/release}
 NGINX=${NGINX:-$HOME/tools/nginx/sbin/nginx}
 WRK=${WRK:-$HOME/tools/bin/wrk}
@@ -85,9 +87,9 @@ start_upstream() {
   wait_port "$port"
 }
 
-# start_proxy <config-file>; writes logs to $WORK/proxy.log
+# start_proxy <config-file> [binary]; writes logs to $WORK/proxy.log
 start_proxy() {
-  taskset -c "$PROXY_CPUS" "$PROXY_BIN" --config "$1" >"$WORK/proxy.log" 2>&1 &
+  taskset -c "$PROXY_CPUS" "${2:-$PROXY_BIN}" --config "$1" >"$WORK/proxy.log" 2>&1 &
   PROXY_PID=$!
   PIDS+=("$!")
   wait_port "$PROXY_PORT"

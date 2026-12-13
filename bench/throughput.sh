@@ -97,6 +97,9 @@ for round in $(seq 1 "$ROUNDS"); do
     measure direct "$UPSTREAM_BASE_PORT" "$payload" "$round" "${UPSTREAM_PIDS[0]}"
     start_forward; measure hyper-forward "$FORWARD_PORT" "$payload" "$round" "$FORWARD_PID"; kill "$FORWARD_PID"; wait_closed "$FORWARD_PORT"
     start_proxy "$WORK/proxy.toml"; measure proxy "$PROXY_PORT" "$payload" "$round" "$PROXY_PID"; kill "$PROXY_PID"; wait_closed "$PROXY_PORT"
+    if [ -x "$PROXY_BIN_MIMALLOC" ]; then
+      start_proxy "$WORK/proxy.toml" "$PROXY_BIN_MIMALLOC"; measure proxy-mimalloc "$PROXY_PORT" "$payload" "$round" "$PROXY_PID"; kill "$PROXY_PID"; wait_closed "$PROXY_PORT"
+    fi
     start_nginx "$UPSTREAM"; measure nginx "$NGINX_PORT" "$payload" "$round" "$NGINX_MASTER"; stop_nginx
     if [ "$payload" = 1024 ]; then
       start_proxy "$WORK/proxy-logged.toml"; measure proxy-access-log "$PROXY_PORT" "$payload" "$round" "$PROXY_PID"; kill "$PROXY_PID"; wait_closed "$PROXY_PORT"
@@ -109,6 +112,9 @@ for round in $(seq 1 "$ROUNDS"); do
     latency direct "$UPSTREAM_BASE_PORT" "$payload" "$round"
     start_forward; latency hyper-forward "$FORWARD_PORT" "$payload" "$round"; kill "$FORWARD_PID"; wait_closed "$FORWARD_PORT"
     start_proxy "$WORK/proxy.toml"; latency proxy "$PROXY_PORT" "$payload" "$round"; kill "$PROXY_PID"; wait_closed "$PROXY_PORT"
+    if [ -x "$PROXY_BIN_MIMALLOC" ]; then
+      start_proxy "$WORK/proxy.toml" "$PROXY_BIN_MIMALLOC"; latency proxy-mimalloc "$PROXY_PORT" "$payload" "$round"; kill "$PROXY_PID"; wait_closed "$PROXY_PORT"
+    fi
     start_nginx "$UPSTREAM"; latency nginx "$NGINX_PORT" "$payload" "$round"; stop_nginx
   done
 done

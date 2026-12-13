@@ -1,0 +1,3 @@
+proxy-pooled/r1 sent=15000 ok=15000 success=100.0000% p50=0.97ms p99=3.88ms p99.9=6.09ms
+proxy-no-pool/r1 sent=15000 ok=15000 success=100.0000% p50=1.73ms p99=5.65ms p99.9=7.26ms
+nginx-keepalive/r1 sent=15000 ok=15000 success=100.0000% p50=1.57ms p99=3.90ms p99.9=5.13ms

@@ -33,9 +33,11 @@ for round in $(seq 1 "$ROUNDS"); do
       proxy-no-pool) config 0 > "$WORK/f.toml"; start_proxy "$WORK/f.toml"; port=$PROXY_PORT ;;
       nginx-keepalive) start_nginx "server $ADDR:$UPSTREAM_BASE_PORT; keepalive 512;"; port=$NGINX_PORT ;;
       nginx-no-keepalive)
-        start_nginx "server $ADDR:$UPSTREAM_BASE_PORT;" "proxy_http_version 1.0;"
-        sed -i 's/proxy_http_version 1.1;//; s/proxy_set_header Connection "";//' "$WORK/nginx/nginx.conf"
-        "$NGINX" -p "$WORK/nginx" -c "$WORK/nginx/nginx.conf" -s reload; sleep 0.5
+        # nginx 1.30 reuses upstream connections even without a keepalive directive, so force a
+        # new connection per request by asking the upstream to close.
+        start_nginx "server $ADDR:$UPSTREAM_BASE_PORT;"
+        sed -i 's/proxy_set_header Connection "";/proxy_set_header Connection "close";/' "$WORK/nginx/nginx.conf"
+        "$NGINX" -p "$WORK/nginx" -c "$WORK/nginx/nginx.conf" -s reload; sleep 1
         port=$NGINX_PORT ;;
     esac
     before=$(curl -s "http://$ADDR:$UPSTREAM_BASE_PORT/admin/stats" | sed 's/.*connections=\([0-9]*\).*/\1/')
