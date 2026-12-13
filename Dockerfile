@@ -4,12 +4,12 @@ WORKDIR /src
 # Build dependencies first so source edits do not invalidate the dependency layer.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
-    && cargo build --release --locked --features mimalloc \
+    && cargo build --release --locked \
     && rm -rf src target/release/.fingerprint/http-reverse-proxy-*
 COPY src ./src
 COPY proxy.example.toml ./
 COPY examples ./examples
-RUN cargo build --release --locked --features mimalloc
+RUN cargo build --release --locked
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/http-reverse-proxy /usr/local/bin/http-reverse-proxy

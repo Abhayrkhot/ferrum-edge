@@ -30,8 +30,8 @@ Rewrite of the proxy core into modules; crate and binary `http-reverse-proxy`.
 - W3C trace context, histograms and per-reason counters, `/_proxy/status`, `/_proxy/reload`,
   draining-aware readiness and two-phase graceful shutdown.
 - Rejection of unknown configuration keys; `http-reverse-proxy --check`.
-- Optional `profiling` (flamegraph) and `mimalloc` features; Dockerfile, Kubernetes manifest,
-  Prometheus alerts, CI.
+- Optional `profiling` (flamegraph) and `mimalloc` features (mimalloc measured no gain, so it is
+  off by default); Dockerfile, Kubernetes manifest, Prometheus alerts, CI.
 - Benchmark suite: upstream server, open-loop load generator, bare hyper forwarder, scripts for
   throughput, latency, failure injection, balancing, overload, reload, pooling and soak.
 
