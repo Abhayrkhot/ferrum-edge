@@ -217,7 +217,8 @@ machine_info() {
     echo "rustc: $(rustc --version 2>/dev/null || echo n/a)"
     echo "nginx: $("$NGINX" -v 2>&1)"
     echo "wrk: $("$WRK" --version 2>&1 | head -1)"
-    echo "ferrum commit: $(git -C "$REPO" rev-parse --short HEAD) $(git -C "$REPO" diff --quiet || echo '(dirty)')"
+    # Only the measured code counts as dirty, not docs or scripts.
+    echo "ferrum commit: $(git -C "$REPO" rev-parse --short HEAD) $(git -C "$REPO" diff --quiet HEAD -- src Cargo.toml Cargo.lock bench/tools/src || echo '(uncommitted code changes)')"
     echo "cpus: proxy=$PROXY_CPUS upstream=$UPSTREAM_CPUS client=$CLIENT_CPUS"
     echo "loadavg: $(cut -d' ' -f1-3 /proc/loadavg)"
   }
