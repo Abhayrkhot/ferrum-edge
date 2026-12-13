@@ -10,6 +10,8 @@ set -euo pipefail
 BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$BENCH_DIR/.." && pwd)
 FERRUM=${FERRUM:-$REPO/target/release/ferrum}
+# Same build with the mimalloc feature (bench/run_all.sh builds it); used as an extra contender.
+FERRUM_MIMALLOC=${FERRUM_MIMALLOC:-$REPO/target/release/ferrum-mimalloc}
 TOOLS=${TOOLS:-$BENCH_DIR/tools/target/release}
 NGINX=${NGINX:-$HOME/tools/nginx/sbin/nginx}
 WRK=${WRK:-$HOME/tools/bin/wrk}
@@ -85,9 +87,9 @@ start_upstream() {
   wait_port "$port"
 }
 
-# start_ferrum <config-file>; writes logs to $WORK/ferrum.log
+# start_ferrum <config-file> [binary]; writes logs to $WORK/ferrum.log
 start_ferrum() {
-  taskset -c "$PROXY_CPUS" "$FERRUM" --config "$1" >"$WORK/ferrum.log" 2>&1 &
+  taskset -c "$PROXY_CPUS" "${2:-$FERRUM}" --config "$1" >"$WORK/ferrum.log" 2>&1 &
   FERRUM_PID=$!
   PIDS+=("$!")
   wait_port "$PROXY_PORT"

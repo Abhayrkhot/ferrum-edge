@@ -1,0 +1,185 @@
+{
+  "label": "ferrum-pooled/r1",
+  "url": "http://127.0.0.1:18080/payload",
+  "rate": 1000,
+  "duration_s": 15,
+  "connections": 256,
+  "timeout_ms": 3000,
+  "sent": 15000,
+  "ok": 15000,
+  "non_2xx": 0,
+  "connect_errors": 0,
+  "other_errors": 0,
+  "timeouts": 0,
+  "success_rate": 1.0,
+  "achieved_rps": 1000.0202160086787,
+  "status_counts": {},
+  "latency_ok": {
+    "p50_ms": 0.972,
+    "p90_ms": 1.828,
+    "p99_ms": 3.881,
+    "p999_ms": 6.087,
+    "max_ms": 7.831,
+    "mean_ms": 1.0954393999999998
+  },
+  "latency_all": {
+    "p50_ms": 0.972,
+    "p90_ms": 1.828,
+    "p99_ms": 3.881,
+    "p999_ms": 6.087,
+    "max_ms": 7.831,
+    "mean_ms": 1.0954393999999998
+  },
+  "timeline": [
+    {
+      "t": 0,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 1.15,
+      "p99_ms": 4.447
+    },
+    {
+      "t": 1,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 1.125,
+      "p99_ms": 4.631
+    },
+    {
+      "t": 2,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.933,
+      "p99_ms": 4.023
+    },
+    {
+      "t": 3,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.888,
+      "p99_ms": 2.685
+    },
+    {
+      "t": 4,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.911,
+      "p99_ms": 2.715
+    },
+    {
+      "t": 5,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.915,
+      "p99_ms": 2.311
+    },
+    {
+      "t": 6,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.9,
+      "p99_ms": 2.111
+    },
+    {
+      "t": 7,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.895,
+      "p99_ms": 1.903
+    },
+    {
+      "t": 8,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.908,
+      "p99_ms": 2.049
+    },
+    {
+      "t": 9,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.89,
+      "p99_ms": 1.97
+    },
+    {
+      "t": 10,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.923,
+      "p99_ms": 1.999
+    },
+    {
+      "t": 11,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 0.899,
+      "p99_ms": 2.155
+    },
+    {
+      "t": 12,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 1.535,
+      "p99_ms": 5.939
+    },
+    {
+      "t": 13,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 1.009,
+      "p99_ms": 4.499
+    },
+    {
+      "t": 14,
+      "sent": 1000,
+      "ok": 1000,
+      "non_2xx": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "p50_ms": 1.07,
+      "p99_ms": 3.833
+    }
+  ]
+}

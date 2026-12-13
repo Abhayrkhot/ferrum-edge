@@ -56,7 +56,7 @@ rows = jsonl(os.path.join(RESULTS, "throughput", "throughput.jsonl"))
 if rows:
     lines += ["## Throughput (wrk, 256 connections, closed loop)", ""]
     payloads = sorted({r["payload"] for r in rows})
-    order = ["direct", "hyper-forward", "ferrum", "nginx", "ferrum-access-log", "nginx-access-log"]
+    order = ["direct", "hyper-forward", "ferrum", "ferrum-mimalloc", "nginx", "ferrum-access-log", "nginx-access-log"]
     contenders = [c for c in order if any(r["contender"] == c for r in rows)]
     summary["throughput"] = {}
     for payload in payloads:
@@ -90,7 +90,7 @@ if rows:
     for payload in sorted({r["payload"] for r in rows}):
         lines += [f"### {payload:,} B responses", "", "| contender | p50 | p90 | p99 | p99.9 | p99.99 | rounds |",
                   "|---|---:|---:|---:|---:|---:|---:|"]
-        for contender in ["direct", "hyper-forward", "ferrum", "nginx"]:
+        for contender in ["direct", "hyper-forward", "ferrum", "ferrum-mimalloc", "nginx"]:
             sample = [r for r in rows if r["contender"] == contender and r["payload"] == payload]
             if not sample:
                 continue

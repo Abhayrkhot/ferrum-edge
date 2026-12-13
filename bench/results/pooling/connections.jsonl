@@ -1,0 +1,3 @@
+{"contender":"ferrum-pooled","round":1,"upstream_connections":7}
+{"contender":"ferrum-no-pool","round":1,"upstream_connections":15009}
+{"contender":"nginx-keepalive","round":1,"upstream_connections":18}

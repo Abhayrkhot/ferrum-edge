@@ -97,6 +97,9 @@ for round in $(seq 1 "$ROUNDS"); do
     measure direct "$UPSTREAM_BASE_PORT" "$payload" "$round" "${UPSTREAM_PIDS[0]}"
     start_forward; measure hyper-forward "$FORWARD_PORT" "$payload" "$round" "$FORWARD_PID"; kill "$FORWARD_PID"; wait_closed "$FORWARD_PORT"
     start_ferrum "$WORK/ferrum.toml"; measure ferrum "$PROXY_PORT" "$payload" "$round" "$FERRUM_PID"; kill "$FERRUM_PID"; wait_closed "$PROXY_PORT"
+    if [ -x "$FERRUM_MIMALLOC" ]; then
+      start_ferrum "$WORK/ferrum.toml" "$FERRUM_MIMALLOC"; measure ferrum-mimalloc "$PROXY_PORT" "$payload" "$round" "$FERRUM_PID"; kill "$FERRUM_PID"; wait_closed "$PROXY_PORT"
+    fi
     start_nginx "$UPSTREAM"; measure nginx "$NGINX_PORT" "$payload" "$round" "$NGINX_MASTER"; stop_nginx
     if [ "$payload" = 1024 ]; then
       start_ferrum "$WORK/ferrum-logged.toml"; measure ferrum-access-log "$PROXY_PORT" "$payload" "$round" "$FERRUM_PID"; kill "$FERRUM_PID"; wait_closed "$PROXY_PORT"
@@ -109,6 +112,9 @@ for round in $(seq 1 "$ROUNDS"); do
     latency direct "$UPSTREAM_BASE_PORT" "$payload" "$round"
     start_forward; latency hyper-forward "$FORWARD_PORT" "$payload" "$round"; kill "$FORWARD_PID"; wait_closed "$FORWARD_PORT"
     start_ferrum "$WORK/ferrum.toml"; latency ferrum "$PROXY_PORT" "$payload" "$round"; kill "$FERRUM_PID"; wait_closed "$PROXY_PORT"
+    if [ -x "$FERRUM_MIMALLOC" ]; then
+      start_ferrum "$WORK/ferrum.toml" "$FERRUM_MIMALLOC"; latency ferrum-mimalloc "$PROXY_PORT" "$payload" "$round"; kill "$FERRUM_PID"; wait_closed "$PROXY_PORT"
+    fi
     start_nginx "$UPSTREAM"; latency nginx "$NGINX_PORT" "$payload" "$round"; stop_nginx
   done
 done
