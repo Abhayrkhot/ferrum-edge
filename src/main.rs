@@ -1,26 +1,121 @@
+use std::{
+    net::{SocketAddr, ToSocketAddrs},
+    process::ExitCode,
+};
+
 use clap::Parser;
-use rust_proxy::Config;
+use http_reverse_proxy::{Config, Proxy, shutdown_signal};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Asynchronous HTTP reverse proxy.
 #[derive(Parser)]
+#[command(version, about)]
 struct Args {
+    /// Configuration file (TOML).
     #[arg(short, long, default_value = "proxy.toml")]
     config: String,
+    /// Validate the configuration and exit.
+    #[arg(long)]
+    check: bool,
+    /// Runtime worker threads (default: one per CPU the process may run on).
+    #[arg(long)]
+    workers: Option<usize>,
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let config = match Config::from_file(&args.config) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("http-reverse-proxy: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.check {
+        println!(
+            "{}: configuration is valid ({} pool(s), {} route(s))",
+            args.config,
+            config.pools.len() + usize::from(!config.backends.is_empty()),
+            config.routes.len().max(1)
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let (writer, _flush_guard) = tracing_appender::non_blocking(std::io::stdout());
     tracing_subscriber::fmt()
         .json()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(writer)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
-    let args = Args::parse();
-    let config = Config::from_file(&args.config)?;
-    let listener = TcpListener::bind(&config.listen).await?;
-    let admin_listener = TcpListener::bind(&config.admin_listen).await?;
-    info!(address = %config.listen, admin_address = %config.admin_listen, backends = config.backends.len(), "proxy listening");
-    rust_proxy::serve(config, listener, admin_listener).await?;
+
+    match rlimit::increase_nofile_limit(u64::MAX) {
+        Ok(limit) => info!(
+            nofile = limit,
+            "file descriptor limit raised to the hard limit"
+        ),
+        Err(error) => warn!(%error, "could not raise the file descriptor limit"),
+    }
+
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    if let Some(workers) = args.workers {
+        runtime.worker_threads(workers.max(1));
+    }
+    let runtime = match runtime.build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("http-reverse-proxy: failed to start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(config, args.config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            error!(error = %failure, "proxy exited with an error");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(config: Config, path: String) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = bind(&config.listen)?;
+    let admin = bind(&config.admin_listen)?;
+    info!(
+        address = %config.listen,
+        admin_address = %config.admin_listen,
+        tls = config.tls.is_some(),
+        "proxy listening"
+    );
+    Proxy::new(config)
+        .await?
+        .with_config_path(path)
+        .run(listener, admin, shutdown_signal())
+        .await?;
+    info!("proxy stopped");
     Ok(())
+}
+
+/// Binds with SO_REUSEADDR and a deep accept backlog.
+fn bind(address: &str) -> std::io::Result<TcpListener> {
+    let address: SocketAddr = address.to_socket_addrs()?.next().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{address} did not resolve"),
+        )
+    })?;
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(4096)?;
+    TcpListener::from_std(socket.into())
 }

@@ -1,0 +1,61 @@
+# Two pools behind host- and path-based routes, with per-pool policy, limits and retries.
+listen = "0.0.0.0:8080"
+admin_listen = "127.0.0.1:9090"
+request_timeout_ms = 2000
+
+[[pools]]
+name = "api"
+load_balancing = "least_connections"
+max_concurrent_requests = 2000    # per-pool bound ...
+queue_size = 200                  # ... with a bounded wait queue
+queue_timeout_ms = 50
+passive_failure_threshold = 5
+half_open_requests = 3
+backends = [
+  { url = "http://10.0.1.10:8080", weight = 2 },
+  { url = "http://10.0.1.11:8080", weight = 2 },
+  { url = "http://10.0.1.12:8080", weight = 1 },
+]
+[pools.retry]
+attempts = 3
+on = ["connect_failure", "reset", "gateway_error"]
+
+[[pools]]
+name = "web"
+protocol = "http2"                # h2c to the upstream
+backends = [{ url = "http://10.0.2.10:8080" }]
+
+[[pools]]
+name = "billing"
+backends = [{ url = "https://billing.internal:8443" }]
+[pools.upstream_tls]
+ca_file = "/etc/http-reverse-proxy/internal-ca.pem"
+client_cert_file = "/etc/http-reverse-proxy/proxy.pem"   # mutual TLS
+client_key_file = "/etc/http-reverse-proxy/proxy-key.pem"
+
+[[routes]]
+name = "api-v2"
+host = "api.example.com"
+path_prefix = "/v2"
+prefix_rewrite = "/api"
+pool = "api"
+timeout_ms = 1500
+rate_limit = { requests_per_second = 200, burst = 400, key = "header:x-api-key" }
+
+[[routes]]
+name = "billing"
+path_prefix = "/billing"
+strip_prefix = true
+pool = "billing"
+
+[[routes]]
+name = "canary"
+host = "*.example.com"
+headers = { "x-canary" = "1" }
+pool = "web"
+preserve_host = true
+
+[[routes]]
+name = "web"
+pool = "web"
+rate_limit = { requests_per_second = 50, key = "client_ip" }
