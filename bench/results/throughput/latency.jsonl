@@ -1,0 +1,5 @@
+{"contender": "direct", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39846.4, "p50_ms": 0.89, "p90_ms": 1.46, "p99_ms": 1.84, "p999_ms": 2.11, "p9999_ms": 3.3}
+{"contender": "hyper-forward", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39843.71, "p50_ms": 1.01, "p90_ms": 1.63, "p99_ms": 2.08, "p999_ms": 2.51, "p9999_ms": 3.38}
+{"contender": "ferrum", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39845.78, "p50_ms": 1.15, "p90_ms": 2.15, "p99_ms": 18.98, "p999_ms": 34.33, "p9999_ms": 41.95}
+{"contender": "nginx", "payload": 1024, "round": 1, "rate": 40000, "achieved_rps": 39844.8, "p50_ms": 0.96, "p90_ms": 1.58, "p99_ms": 2.05, "p999_ms": 2.3, "p9999_ms": 2.76}
+{"contender": "direct", "payload": 16384, "round": 1, "rate": 40000, "achieved_rps": 39845.02, "p50_ms": 0.92, "p90_ms": 1.5, "p99_ms": 1.93, "p999_ms": 2.17, "p9999_ms": 3.19}

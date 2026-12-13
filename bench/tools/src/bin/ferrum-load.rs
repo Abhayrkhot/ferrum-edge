@@ -153,8 +153,12 @@ async fn run_phase(
         while issued < due {
             let intended = start + Duration::from_nanos((issued as f64 * interval_ns) as u64);
             let second = (issued as f64 * interval_ns / 1e9) as usize;
-            let (client, slots, records, url) =
-                (client.clone(), slots.clone(), records.clone(), args.url.clone());
+            let (client, slots, records, url) = (
+                client.clone(),
+                slots.clone(),
+                records.clone(),
+                args.url.clone(),
+            );
             tasks.spawn(async move {
                 let _slot = slots.acquire_owned().await.unwrap();
                 let request = Request::get(url.as_str()).body(Empty::new()).unwrap();
@@ -172,7 +176,11 @@ async fn run_phase(
                         let connect = error
                             .downcast_ref::<hyper_util::client::legacy::Error>()
                             .is_some_and(|e| e.is_connect());
-                        if connect { Kind::ConnectError } else { Kind::OtherError }
+                        if connect {
+                            Kind::ConnectError
+                        } else {
+                            Kind::OtherError
+                        }
                     }
                     Err(_) => Kind::Timeout,
                 };
@@ -306,7 +314,11 @@ fn summarize(args: &Args, records: Vec<Record>, wall: Duration) -> Report {
         connect_errors,
         other_errors,
         timeouts,
-        success_rate: if sent == 0 { 0.0 } else { ok as f64 / sent as f64 },
+        success_rate: if sent == 0 {
+            0.0
+        } else {
+            ok as f64 / sent as f64
+        },
         achieved_rps: sent as f64 / wall.as_secs_f64(),
         status_counts,
         latency_ok: latency(&ok_hist),

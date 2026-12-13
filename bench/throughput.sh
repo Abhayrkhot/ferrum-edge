@@ -41,16 +41,17 @@ NGINX_LOG='log_format json escape=json '"'"'{"ts":"$time_iso8601","request_id":"
 measure() {
   local name=$1 port=$2 payload=$3 round=$4; shift 4
   local url="http://$ADDR:$port/payload?size=$payload"
+  wait_quiet
   taskset -c "$CLIENT_CPUS" "$WRK" -t4 -c"$CONNECTIONS" -d2s "$url" >/dev/null
   local before after
   before=$(cpu_seconds "$@")
   taskset -c "$CLIENT_CPUS" "$WRK" -t4 -c"$CONNECTIONS" -d"${DURATION}s" --latency "$url" \
     > "$OUT/raw/wrk-$name-$payload-r$round.txt"
   after=$(cpu_seconds "$@")
-  python3 - "$OUT/raw/wrk-$name-$payload-r$round.txt" "$name" "$payload" "$round" "$before" "$after" "$(rss_kib "$@")" \
+  python3 - "$OUT/raw/wrk-$name-$payload-r$round.txt" "$name" "$payload" "$round" "$before" "$after" "$(rss_kib "$@")" "$LAST_BUSY" \
     >> "$OUT/throughput.jsonl" <<'PY'
 import json, re, sys
-path, name, payload, rnd, before, after, rss = sys.argv[1:]
+path, name, payload, rnd, before, after, rss, busy = sys.argv[1:]
 text = open(path).read()
 rps = float(re.search(r"Requests/sec:\s+([\d.]+)", text).group(1))
 total = int(re.search(r"(\d+) requests in", text).group(1))
@@ -60,7 +61,7 @@ cpu = float(after) - float(before)
 print(json.dumps({"contender": name, "payload": int(payload), "round": int(rnd), "rps": rps,
                   "requests": total, "errors": errors, "non_2xx": non2xx,
                   "cpu_seconds": cpu, "cpu_us_per_request": (cpu * 1e6 / total) if name != "direct" else None,
-                  "rss_kib": int(rss) if name != "direct" else None}))
+                  "rss_kib": int(rss) if name != "direct" else None, "pcore_busy_before": int(busy)}))
 PY
   log "$name payload=$payload round=$round $(tail -1 "$OUT/throughput.jsonl" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d["rps"]), "req/s")')"
 }
@@ -68,12 +69,15 @@ PY
 latency() {
   local name=$1 port=$2 payload=$3 round=$4
   local url="http://$ADDR:$port/payload?size=$payload"
+  wait_quiet
+  # Warm-up at the same rate so connection pools and caches are in steady state.
+  taskset -c "$CLIENT_CPUS" "$WRK2" -t4 -c128 -d5s -R"$LAT_RATE" "$url" >/dev/null
   taskset -c "$CLIENT_CPUS" "$WRK2" -t4 -c128 -d"${LAT_DURATION}s" -R"$LAT_RATE" --latency "$url" \
     > "$OUT/raw/wrk2-$name-$payload-r$round.txt"
-  python3 - "$OUT/raw/wrk2-$name-$payload-r$round.txt" "$name" "$payload" "$round" "$LAT_RATE" \
+  python3 - "$OUT/raw/wrk2-$name-$payload-r$round.txt" "$name" "$payload" "$round" "$LAT_RATE" "$LAST_BUSY" \
     >> "$OUT/latency.jsonl" <<'PY'
 import json, re, sys
-path, name, payload, rnd, rate = sys.argv[1:]
+path, name, payload, rnd, rate, busy = sys.argv[1:]
 text = open(path).read()
 def pct(p):
     m = re.search(r"^\s*%s%%\s+([\d.]+)(us|ms|s)\s*$" % re.escape(p), text, re.M)
@@ -82,7 +86,8 @@ def pct(p):
 rps = float(re.search(r"Requests/sec:\s+([\d.]+)", text).group(1))
 print(json.dumps({"contender": name, "payload": int(payload), "round": int(rnd), "rate": int(rate),
                   "achieved_rps": rps, "p50_ms": pct("50.000"), "p90_ms": pct("90.000"),
-                  "p99_ms": pct("99.000"), "p999_ms": pct("99.900"), "p9999_ms": pct("99.990")}))
+                  "p99_ms": pct("99.000"), "p999_ms": pct("99.900"), "p9999_ms": pct("99.990"),
+                  "pcore_busy_before": int(busy)}))
 PY
   log "$name latency payload=$payload round=$round $(tail -1 "$OUT/latency.jsonl" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("p50", d["p50_ms"], "p99", d["p99_ms"])')"
 }

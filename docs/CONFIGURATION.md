@@ -1,0 +1,150 @@
+# Configuration reference
+
+The configuration file is TOML. Unknown keys are rejected at every level, so a typo fails
+validation instead of being ignored. Validate a file without starting the proxy:
+
+```bash
+ferrum --check --config proxy.toml
+```
+
+Examples: [`proxy.example.toml`](../proxy.example.toml) (one pool, the compatibility form) and
+[`examples/multi-pool.toml`](../examples/multi-pool.toml) (pools, routes, TLS upstreams, rate
+limits).
+
+## Process settings (top level only)
+
+| key | default | reloadable | meaning |
+|---|---|---|---|
+| `listen` | required | no | data-plane address |
+| `admin_listen` | `127.0.0.1:9090` | no | admin plane (metrics, probes, status, reload); keep it private |
+| `max_concurrent_requests` | `10000` | yes | in-flight limit; excess gets 503 + `Retry-After: 1` |
+| `max_connections` | `65536` | no | open downstream connections; the accept loop pauses at the limit |
+| `trust_forwarded_headers` | `false` | yes | append to client `X-Forwarded-*` instead of replacing them |
+| `access_log` | `true` | yes | one JSON line per request on stdout |
+| `http2` | `true` | no | accept h2c (prior knowledge) and h2 over TLS (ALPN) |
+| `http2_max_concurrent_streams` | `256` | no | per HTTP/2 connection |
+| `header_read_timeout_ms` | `10000` | no | time to receive complete request headers |
+| `shutdown_delay_ms` | `0` | no | serve while reporting not-ready after SIGTERM |
+| `shutdown_grace_period_ms` | `30000` | no | time allowed for in-flight requests to finish |
+
+### `[tls]` (downstream TLS)
+
+| key | meaning |
+|---|---|
+| `cert_file` | PEM certificate chain |
+| `key_file` | PEM private key (PKCS#8, PKCS#1 or SEC1) |
+| `client_ca_file` | optional; when set, clients must present a certificate signed by this CA |
+
+When `[tls]` is present the data listener accepts only TLS. Certificate files are re-read on
+reload and apply to new connections.
+
+## Pools
+
+Pool settings can be written at the top level, where they are defaults for every pool, or inside
+a `[[pools]]` entry, where they override the defaults. The effective value is the pool's, else the
+top level's, else the built-in default.
+
+```toml
+request_timeout_ms = 2000            # default for every pool
+
+[[pools]]
+name = "api"
+load_balancing = "least_connections"
+request_timeout_ms = 500             # this pool only
+backends = [{ url = "http://10.0.1.10:8080", weight = 2 }, { url = "http://10.0.1.11:8080" }]
+```
+
+A top-level `backends` list is the compatibility form of a pool named `default`. Defining both
+top-level `backends` and an explicit pool named `default` is an error.
+
+### Pool-only keys
+
+| key | default | meaning |
+|---|---|---|
+| `name` | required | letters, digits, `-`, `_` |
+| `backends` | required | `[{ url = "...", weight = 1 }]`; `http` or `https`, no path or query |
+| `max_concurrent_requests` | unlimited | in-flight limit for this pool |
+| `queue_size` | `0` | requests that may wait for a slot when the pool is full |
+| `queue_timeout_ms` | `100` | longest wait before a queued request is shed |
+
+### Pool settings (top level or per pool)
+
+| key | default | meaning |
+|---|---|---|
+| `load_balancing` | `round_robin` | `round_robin`, `weighted_round_robin`, `least_connections`, `power_of_two_choices` |
+| `protocol` | `http1` | `http2` speaks h2c to `http://` and ALPN h2 to `https://` backends |
+| `request_timeout_ms` | `5000` | time for the upstream to return response headers |
+| `connect_timeout_ms` | `min(1000, request_timeout_ms)` | TCP connect timeout |
+| `max_idle_connections_per_backend` | `512` | pooled keep-alive connections per backend; `0` disables pooling |
+| `idle_connection_timeout_ms` | `30000` | close pooled connections idle this long |
+| `health_checks` | `true` | active probing on/off |
+| `health_check_path` | `/health` | `GET`; healthy means 2xx with a complete body |
+| `health_check_interval_ms` | `2000` | |
+| `health_check_timeout_ms` | `min(1000, interval)` | per probe |
+| `healthy_threshold` | `1` | consecutive successes to mark a backend up |
+| `unhealthy_threshold` | `2` | consecutive failures to mark it down |
+| `passive_failure_threshold` | `3` | consecutive failed requests that open the circuit; `0` disables |
+| `circuit_breaker_cooldown_ms` | `10000` | time open before a trial request |
+| `circuit_breaker_max_cooldown_ms` | `60000` | cap for the doubling cooldown after failed trials |
+| `half_open_requests` | `1` | trial requests admitted while half-open; that many successes close it |
+
+### `[retry]` / `[pools.retry]`
+
+Merged field by field: a pool's `[pools.retry]` overrides only the keys it sets.
+
+| key | default | meaning |
+|---|---|---|
+| `attempts` | `2` | total attempts including the first (1 to 5); each on a different backend |
+| `on` | `["connect_failure", "reset"]` | also `timeout`, `gateway_error` (502, 503, 504) |
+| `budget_ratio` | `0.2` | retries allowed as a fraction of original requests |
+| `budget_min_per_second` | `10` | retries always allowed per second |
+| `backoff_base_ms` | `10` | full-jitter exponential backoff base |
+| `backoff_max_ms` | `100` | backoff cap |
+| `max_replay_body_bytes` | `65536` | larger or chunked bodies are streamed and never retried |
+
+`connect_failure` is retried for any method (the request was never sent). Everything else is
+retried only for idempotent methods.
+
+### `[pools.upstream_tls]`
+
+| key | meaning |
+|---|---|
+| `ca_file` | PEM CA bundle for upstream certificates; default is the Mozilla root set |
+| `client_cert_file`, `client_key_file` | client certificate for mutual TLS; set both or neither |
+
+## Routes
+
+Routes are tried in the order they are written; the first match wins. With no `[[routes]]`, every
+request goes to the pool named `default` (or the only pool).
+
+| key | default | meaning |
+|---|---|---|
+| `name` | `route-<index>` | label for metrics and logs; must be unique |
+| `pool` | `default` | target pool |
+| `host` | any | `api.example.com` or `*.example.com` (one or more labels); no port |
+| `path_prefix` | any | segment-aware: `/api` matches `/api` and `/api/x`, not `/apix` |
+| `headers` | none | `{ "x-canary" = "1" }`; all must match exactly |
+| `strip_prefix` | `false` | remove the matched prefix before forwarding |
+| `prefix_rewrite` | none | replace the matched prefix, e.g. `/v2` to `/api` |
+| `timeout_ms` | pool's | overrides `request_timeout_ms` |
+| `preserve_host` | `false` | forward the client's Host instead of the backend authority |
+| `rate_limit` | none | `{ requests_per_second = 100.0, burst = 200, key = "client_ip" }` |
+
+Rate-limit keys: `client_ip` (the right-most `X-Forwarded-For` entry when forwarded headers are
+trusted, else the TCP peer), `route` (one bucket for the route), or `header:<name>` (for example
+`header:x-api-key`; requests without the header share one bucket). `burst` defaults to one second
+of traffic.
+
+## Headers the proxy sets
+
+| header | upstream request | response |
+|---|---|---|
+| `Host` | backend authority (or the client's with `preserve_host`) | |
+| `X-Forwarded-For` | client address (appended when trusted) | |
+| `X-Forwarded-Proto`, `X-Forwarded-Host` | `http`/`https` and the original Host | |
+| `X-Request-Id` | the client's if valid, else the trace id | echoed |
+| `traceparent` | same trace, the proxy's span as parent | |
+
+Hop-by-hop headers (`Connection` and every header it names, `Keep-Alive`, `Proxy-*`, `TE` except
+`trailers` toward HTTP/2, `Trailer`, `Transfer-Encoding`, `Upgrade`) are removed in both
+directions, except that `Upgrade` is carried through for protocol upgrades.

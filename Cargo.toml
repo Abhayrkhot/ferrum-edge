@@ -43,8 +43,12 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 webpki-roots = "1"
 pprof = { version = "0.15", default-features = false, features = ["flamegraph"], optional = true }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [features]
+default = []
+# Use mimalloc as the global allocator in the ferrum binary.
+mimalloc = ["dep:mimalloc"]
 # CPU profiling without perf_event access: `cargo build --release --features profiling`, then run
 # with FERRUM_PROFILE=<prefix> to write <prefix>.svg and <prefix>.folded on shutdown.
 profiling = ["dep:pprof"]

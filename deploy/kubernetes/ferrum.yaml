@@ -1,0 +1,96 @@
+# Ferrum Edge on Kubernetes: config, deployment with probes on the admin port, service, PDB.
+#
+# Shutdown ordering: on SIGTERM ferrum reports not-ready immediately and keeps serving for
+# shutdown_delay_ms (5 s here) while endpoints are removed, then drains in-flight requests for up
+# to shutdown_grace_period_ms (20 s). terminationGracePeriodSeconds covers both with margin.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ferrum-config
+data:
+  proxy.toml: |
+    listen = "0.0.0.0:8080"
+    admin_listen = "0.0.0.0:9090"
+    shutdown_delay_ms = 5000
+    shutdown_grace_period_ms = 20000
+    trust_forwarded_headers = true
+    load_balancing = "least_connections"
+    request_timeout_ms = 5000
+
+    [[pools]]
+    name = "app"
+    max_concurrent_requests = 2000
+    queue_size = 200
+    queue_timeout_ms = 50
+    backends = [
+      { url = "http://app-0.app.default.svc.cluster.local:8080" },
+      { url = "http://app-1.app.default.svc.cluster.local:8080" },
+      { url = "http://app-2.app.default.svc.cluster.local:8080" },
+    ]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ferrum
+  labels: { app.kubernetes.io/name: ferrum }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: ferrum }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: ferrum }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /_proxy/metrics
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: ferrum
+          image: ghcr.io/abhayrkhot/ferrum-edge:latest
+          args: ["--config", "/etc/ferrum/proxy.toml"]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: admin, containerPort: 9090 }
+          readinessProbe:
+            httpGet: { path: /_proxy/ready, port: admin }
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: { path: /_proxy/live, port: admin }
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: { cpu: "1", memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/ferrum, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: ferrum-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ferrum
+spec:
+  selector: { app.kubernetes.io/name: ferrum }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ferrum
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: ferrum }

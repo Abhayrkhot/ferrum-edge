@@ -38,7 +38,9 @@ async fn main() {
     let listener = TcpListener::bind(args.listen).await.expect("bind");
     let upstream: &'static str = Box::leak(args.upstream.into_boxed_str());
     loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let client = client.clone();
         tokio::spawn(async move {
@@ -53,7 +55,11 @@ async fn main() {
                         Ok(response) => response.map(|body| body.boxed_unsync()),
                         Err(_) => Response::builder()
                             .status(502)
-                            .body(http_body_util::Empty::new().map_err(|never| match never {}).boxed_unsync())
+                            .body(
+                                http_body_util::Empty::new()
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                            )
                             .unwrap(),
                     };
                     Ok::<_, Infallible>(response)
