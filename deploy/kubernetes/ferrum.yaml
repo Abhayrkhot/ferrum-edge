@@ -51,7 +51,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: ferrum
-          image: ghcr.io/abhayrkhot/ferrum-edge:latest
+          image: ghcr.io/abhayrkhot/http-reverse-proxy:latest
           args: ["--config", "/etc/ferrum/proxy.toml"]
           ports:
             - { name: http, containerPort: 8080 }

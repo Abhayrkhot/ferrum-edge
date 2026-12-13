@@ -11,7 +11,9 @@ ferrum --workers 4 --config proxy.toml            # override the worker-thread c
 Logs are JSON on stdout; set the level with `RUST_LOG` (default `info`). The binary raises its
 open-file limit to the hard limit at startup and logs the value.
 
-The container image (`Dockerfile`) runs as non-root on distroless and uses mimalloc. A
+The container image (`Dockerfile`) runs as non-root on distroless. An optional `mimalloc`
+feature swaps the global allocator; in the benchmarks it gave no throughput or latency gain and
+about 40% more resident memory, so it is off by default. A
 Kubernetes example with probes, PodDisruptionBudget and shutdown timing is in
 [`deploy/kubernetes/ferrum.yaml`](../deploy/kubernetes/ferrum.yaml).
 
