@@ -120,8 +120,15 @@ impl Backend {
         }
     }
 
+    /// Healthy by active checks, or checks are off for the pool. State recorded while checks
+    /// were on is ignored once they are turned off, so disabling checks by reload never strands
+    /// a backend that happened to be down at that moment.
+    pub fn is_healthy(&self, pool: &PoolSettings) -> bool {
+        !pool.health.enabled || self.health.is_up()
+    }
+
     pub fn is_available(&self, now_ms: u64, pool: &PoolSettings) -> bool {
-        self.health.is_up() && self.breaker.is_selectable(now_ms, &pool.breaker)
+        self.is_healthy(pool) && self.breaker.is_selectable(now_ms, &pool.breaker)
     }
 }
 
@@ -136,6 +143,9 @@ pub(crate) struct PoolState {
     pub next: AtomicUsize,
     pub retry_budget: RetryBudget,
     pub metrics: PoolMetrics,
+    /// When the pool's last health-check round started (`Clock` ms, 0 = never), so a checker
+    /// restarted by a reload keeps the original schedule instead of starting over.
+    pub last_probe_ms: AtomicU64,
 }
 
 pub(crate) struct Pool {
@@ -169,10 +179,10 @@ impl Route {
                 _ => return false,
             }
         }
-        if let Some(prefix) = &self.path_prefix {
-            if !prefix_matches(prefix, path) {
-                return false;
-            }
+        if let Some(prefix) = &self.path_prefix
+            && !prefix_matches(prefix, path)
+        {
+            return false;
         }
         self.headers
             .iter()
@@ -551,7 +561,7 @@ impl Shared {
             return;
         }
         for pool in &self.snapshot.load().pools {
-            health::spawn_checker(pool.clone(), receiver.clone());
+            health::spawn_checker(pool.clone(), self.clock, receiver.clone());
         }
     }
 }

@@ -665,8 +665,16 @@ impl Config {
                 reason,
             };
             let pool = route.pool.clone().unwrap_or_else(|| "default".into());
-            if !has_pool(&pool) {
+            let Some(target) = pools.iter().find(|candidate| candidate.name == pool) else {
                 return Err(ProxyError::UnknownPool { route: name, pool });
+            };
+            if route.preserve_host && target.settings.transport.protocol == UpstreamProtocol::Http2
+            {
+                // HTTP/2 carries the host in :authority, which must name the connection's target;
+                // a different Host header would be invalid (RFC 9113 section 8.3.1).
+                return Err(invalid(
+                    "preserve_host is not supported for pools with protocol = \"http2\"".into(),
+                ));
             }
             let host = route
                 .host
@@ -1277,6 +1285,13 @@ mod tests {
                 "retry attempts",
                 format!("{base}[retry]\nattempts = 9\n{}", BACKENDS),
                 |e| matches!(e, ProxyError::InvalidRetry { .. }),
+            ),
+            (
+                "preserve_host on an http2 pool",
+                format!(
+                    "{base}[[pools]]\nname = 'a'\nprotocol = 'http2'\nbackends = [{{ url = 'http://a' }}]\n[[routes]]\npool = 'a'\npreserve_host = true\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidRoute { .. }),
             ),
             (
                 "zero pool limit",

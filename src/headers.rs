@@ -72,22 +72,33 @@ pub(crate) fn wants_upgrade(headers: &HeaderMap) -> bool {
             .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-/// Sets `X-Forwarded-For`. Client-supplied chains are replaced unless the operator trusts the
-/// hop in front of this proxy.
-pub(crate) fn set_forwarded_for(headers: &mut HeaderMap, peer: &HeaderValue, trust_existing: bool) {
-    if trust_existing {
-        let chained = headers
-            .get(&X_FORWARDED_FOR)
-            .and_then(|value| value.to_str().ok())
-            .filter(|existing| !existing.trim().is_empty())
-            .and_then(|existing| {
-                let peer = peer.to_str().ok()?;
-                HeaderValue::from_str(&format!("{existing}, {peer}")).ok()
-            });
-        if let Some(chained) = chained {
-            headers.insert(X_FORWARDED_FOR.clone(), chained);
-            return;
+/// The `X-Forwarded-For` chain across every header line, joined in order. Front proxies may
+/// add their own line rather than appending to the client's.
+fn forwarded_chain(headers: &HeaderMap) -> Option<String> {
+    let mut chain = String::new();
+    for value in headers.get_all(&X_FORWARDED_FOR) {
+        let value = value.to_str().ok()?.trim();
+        if value.is_empty() {
+            continue;
         }
+        if !chain.is_empty() {
+            chain.push_str(", ");
+        }
+        chain.push_str(value);
+    }
+    (!chain.is_empty()).then_some(chain)
+}
+
+/// Sets `X-Forwarded-For`. Client-supplied chains are replaced unless the operator trusts the
+/// hop in front of this proxy, in which case every line is kept and the peer appended.
+pub(crate) fn set_forwarded_for(headers: &mut HeaderMap, peer: &HeaderValue, trust_existing: bool) {
+    if trust_existing
+        && let Some(chain) = forwarded_chain(headers)
+        && let Ok(peer) = peer.to_str()
+        && let Ok(value) = HeaderValue::from_str(&format!("{chain}, {peer}"))
+    {
+        headers.insert(X_FORWARDED_FOR.clone(), value);
+        return;
     }
     headers.insert(X_FORWARDED_FOR.clone(), peer.clone());
 }
@@ -117,22 +128,24 @@ pub(crate) fn set_forwarded_proto_host(
     }
 }
 
-/// The client address used for rate limiting: the right-most `X-Forwarded-For` entry (the one
-/// the trusted front proxy appended) when forwarded headers are trusted, else the TCP peer.
+/// The client address used for rate limiting: the right-most `X-Forwarded-For` entry of the last
+/// header line (the one the trusted front proxy wrote) when forwarded headers are trusted, else
+/// the TCP peer.
 pub(crate) fn client_ip(
     headers: &HeaderMap,
     peer: std::net::IpAddr,
     trust: bool,
 ) -> std::net::IpAddr {
-    if trust {
-        if let Some(ip) = headers
-            .get(&X_FORWARDED_FOR)
+    if trust
+        && let Some(ip) = headers
+            .get_all(&X_FORWARDED_FOR)
+            .iter()
+            .next_back()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.rsplit(',').next())
             .and_then(|last| last.trim().parse().ok())
-        {
-            return ip;
-        }
+    {
+        return ip;
     }
     peer
 }
@@ -216,6 +229,22 @@ mod tests {
         headers.insert(&X_FORWARDED_PROTO, HeaderValue::from_static("https"));
         set_forwarded_proto_host(&mut headers, false, Some(&host), true);
         assert_eq!(headers[&X_FORWARDED_PROTO], "https");
+    }
+
+    #[test]
+    fn every_forwarded_for_line_is_kept_when_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.append(&X_FORWARDED_FOR, HeaderValue::from_static("6.6.6.6"));
+        headers.append(&X_FORWARDED_FOR, HeaderValue::from_static("203.0.113.7"));
+        let peer = HeaderValue::from_static("10.0.0.9");
+        let mut trusted = headers.clone();
+        set_forwarded_for(&mut trusted, &peer, true);
+        assert_eq!(trusted[&X_FORWARDED_FOR], "6.6.6.6, 203.0.113.7, 10.0.0.9");
+        assert_eq!(trusted.get_all(&X_FORWARDED_FOR).iter().count(), 1);
+        let ip = client_ip(&headers, "10.0.0.9".parse().unwrap(), true);
+        assert_eq!(ip, "203.0.113.7".parse::<std::net::IpAddr>().unwrap());
+        set_forwarded_for(&mut headers, &peer, false);
+        assert_eq!(headers[&X_FORWARDED_FOR], "10.0.0.9");
     }
 
     #[test]

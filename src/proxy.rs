@@ -30,7 +30,11 @@ use tracing::warn;
 
 use crate::{
     accesslog,
-    body::{BodyObserver, BoxError, GuardedBody, ProxyBody, empty, full},
+    balancer::Selection,
+    body::{
+        BodyObserver, BoxError, GuardedBody, ProxyBody, TrackedBody, UploadProgress, UploadState,
+        empty, full,
+    },
     breaker::{Breaker, Ticket},
     config::{BreakerSettings, RetryOn, UpstreamProtocol},
     headers::{self, X_REQUEST_ID},
@@ -179,12 +183,13 @@ pub(crate) async fn handle(
     };
 
     let trust = snap.global.trust_forwarded_headers;
-    let original_host = parts.headers.get(HOST).cloned().or_else(|| {
-        parts
-            .uri
-            .authority()
-            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-    });
+    // The request target's authority wins over the Host header (RFC 9112 section 3.2.2), the
+    // same precedence routing used, so the upstream sees the host the route matched.
+    let original_host = parts
+        .uri
+        .authority()
+        .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+        .or_else(|| parts.headers.get(HOST).cloned());
     headers::remove_hop_by_hop(
         &mut parts.headers,
         settings.transport.protocol == UpstreamProtocol::Http2,
@@ -237,14 +242,16 @@ pub(crate) async fn handle(
                 );
             }
             Err(_) => {
+                metrics.reject(Reject::BadRequest);
                 return ex.local(StatusCode::REQUEST_TIMEOUT, "request body timeout\n", None);
             }
         }
     } else {
         // An unbounded or large body is streamed with backpressure and cannot be replayed.
         max_attempts = 1;
-        Outbound::Streaming(Some(body))
+        Outbound::Streaming(Some(body), UploadProgress::new())
     };
+    let upload = outbound.progress();
 
     if max_attempts > 1 {
         pool.state.retry_budget.deposit(&settings.retry);
@@ -252,36 +259,42 @@ pub(crate) async fn handle(
     let idempotent = retry::is_idempotent(&parts.method);
     let mut tried: SmallVec<[usize; 4]> = SmallVec::new();
     let mut failure: Option<(StatusCode, &'static str)> = None;
+    // A retry's target is chosen (and its budget spent) before the failed attempt is given up,
+    // so a retry is only counted, and an upstream response only discarded, when it can happen.
+    let mut next: Option<Selection> = None;
 
     for attempt in 0..max_attempts {
+        let selection = match next.take() {
+            Some(selection) => selection,
+            None => match pool.select(&tried, snap.clock.now_ms()) {
+                Some(selection) => selection,
+                None => {
+                    pool.state
+                        .metrics
+                        .no_healthy_backend
+                        .fetch_add(1, Ordering::Relaxed);
+                    metrics.reject(Reject::NoHealthyBackend);
+                    return ex.local(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no healthy upstream\n",
+                        Some(1),
+                    );
+                }
+            },
+        };
+        let member = selection.index;
+        let backend: &Backend = &pool.members[member].backend;
+        let ticket = TicketGuard {
+            breaker: &backend.breaker,
+            ticket: Some(selection.ticket),
+        };
         if attempt > 0 {
             let delay = retry::backoff(attempt, &settings.retry);
             if !delay.is_zero() {
                 time::sleep(delay).await;
             }
         }
-        let Some(selection) = pool.select(&tried, snap.clock.now_ms()) else {
-            if attempt == 0 {
-                pool.state
-                    .metrics
-                    .no_healthy_backend
-                    .fetch_add(1, Ordering::Relaxed);
-                metrics.reject(Reject::NoHealthyBackend);
-                return ex.local(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "no healthy upstream\n",
-                    Some(1),
-                );
-            }
-            break;
-        };
-        let member = selection.index;
         tried.push(member);
-        let backend: &Backend = &pool.members[member].backend;
-        let ticket = TicketGuard {
-            breaker: &backend.breaker,
-            ticket: Some(selection.ticket),
-        };
         backend.active.fetch_add(1, Ordering::Relaxed);
         ex.active = Some(member);
         ex.upstream = Some(member);
@@ -299,14 +312,37 @@ pub(crate) async fn handle(
             last,
         );
         let sent = Instant::now();
-        let result = time::timeout(timeout, pool.client.request(request)).await;
+        let mut pending = pool.client.request(request);
+        // The upstream timeout bounds the wait for response headers. While a streamed body is
+        // still being uploaded the client sets the pace, so that phase is bounded by an idle
+        // timeout between body chunks instead, and a slow or broken upload is never charged to
+        // the backend.
+        let result = match &upload {
+            None => time::timeout(timeout, &mut pending).await.ok(),
+            Some(progress) => match await_upload(&mut pending, progress, timeout).await {
+                Upload::Responded(output) => Some(output),
+                Upload::Sent => time::timeout(timeout, &mut pending).await.ok(),
+                Upload::Stalled | Upload::ClientFailed => {
+                    let stalled = progress.state() == UploadState::Sending;
+                    drop(ticket);
+                    backend.active.fetch_sub(1, Ordering::Relaxed);
+                    ex.active = None;
+                    metrics.reject(Reject::BadRequest);
+                    return if stalled {
+                        ex.local(StatusCode::REQUEST_TIMEOUT, "request body timeout\n", None)
+                    } else {
+                        ex.local(StatusCode::BAD_REQUEST, "request body interrupted\n", None)
+                    };
+                }
+            },
+        };
         let elapsed = sent.elapsed();
         backend.metrics.response_time.observe(elapsed);
         ex.upstream_time = Some(elapsed);
         let now_ms = snap.clock.now_ms();
 
         let (retry_on, reason) = match result {
-            Ok(Ok(response)) => {
+            Some(Ok(response)) => {
                 let status = response.status();
                 if !status.is_server_error() {
                     backend.metrics.record(Outcome::Success);
@@ -315,21 +351,38 @@ pub(crate) async fn handle(
                 }
                 backend.metrics.record(Outcome::Http5xx);
                 ticket.failure(&settings.breaker, now_ms);
-                let retry = !last
+                let eligible = !last
                     && matches!(status.as_u16(), 502..=504)
                     && idempotent
                     && settings.retry.on.contains(RetryOn::GatewayError)
-                    && outbound.replayable()
-                    && withdraw(pool, now_ms, RetryReason::GatewayError);
-                if !retry {
-                    return forward(ex, response, downstream_upgrade.take());
+                    && outbound.replayable();
+                match eligible
+                    .then(|| secure_retry(pool, &tried, now_ms, RetryReason::GatewayError))
+                    .flatten()
+                {
+                    Some(selection) => {
+                        next = Some(selection);
+                        drop(response);
+                        backend.active.fetch_sub(1, Ordering::Relaxed);
+                        ex.active = None;
+                        continue;
+                    }
+                    // No retry possible: the client gets the upstream's own error response.
+                    None => return forward(ex, response, downstream_upgrade.take()),
                 }
-                failure = Some((status, "upstream unavailable\n"));
-                backend.active.fetch_sub(1, Ordering::Relaxed);
-                ex.active = None;
-                continue;
             }
-            Ok(Err(error)) => {
+            Some(Err(error)) => {
+                if upload
+                    .as_ref()
+                    .is_some_and(|progress| progress.state() == UploadState::Failed)
+                {
+                    // The client's body failed, not the backend.
+                    drop(ticket);
+                    backend.active.fetch_sub(1, Ordering::Relaxed);
+                    ex.active = None;
+                    metrics.reject(Reject::BadRequest);
+                    return ex.local(StatusCode::BAD_REQUEST, "request body interrupted\n", None);
+                }
                 let connect = error.is_connect();
                 backend.metrics.record(if connect {
                     Outcome::ConnectError
@@ -346,7 +399,7 @@ pub(crate) async fn handle(
                     (RetryOn::Reset, RetryReason::Reset)
                 }
             }
-            Err(_) => {
+            None => {
                 backend.metrics.record(Outcome::Timeout);
                 ticket.failure(&settings.breaker, now_ms);
                 warn!(
@@ -361,14 +414,16 @@ pub(crate) async fn handle(
         };
         backend.active.fetch_sub(1, Ordering::Relaxed);
         ex.active = None;
-        let safe = retry_on == RetryOn::ConnectFailure || idempotent;
-        let retry = !last
-            && safe
+        let eligible = !last
+            && (retry_on == RetryOn::ConnectFailure || idempotent)
             && settings.retry.on.contains(retry_on)
-            && outbound.replayable()
-            && withdraw(pool, now_ms, reason);
-        if !retry {
-            break;
+            && outbound.replayable();
+        match eligible
+            .then(|| secure_retry(pool, &tried, now_ms, reason))
+            .flatten()
+        {
+            Some(selection) => next = Some(selection),
+            None => break,
         }
     }
 
@@ -377,21 +432,74 @@ pub(crate) async fn handle(
     ex.local(status, message, None)
 }
 
-/// Takes a retry from the pool's budget, counting the outcome either way.
-fn withdraw(pool: &Pool, now_ms: u64, reason: RetryReason) -> bool {
+/// Picks an untried backend for a retry and, only if there is one, takes a retry from the
+/// pool's budget. Returns `None` (and spends nothing) when no retry can happen.
+fn secure_retry(
+    pool: &Pool,
+    tried: &[usize],
+    now_ms: u64,
+    reason: RetryReason,
+) -> Option<Selection> {
+    let selection = pool.select(tried, now_ms)?;
     if pool
         .state
         .retry_budget
         .try_withdraw(&pool.settings.retry, now_ms)
     {
         pool.state.metrics.retry(reason);
-        true
+        Some(selection)
     } else {
         pool.state
             .metrics
             .retry_budget_exhausted
             .fetch_add(1, Ordering::Relaxed);
-        false
+        pool.members[selection.index]
+            .backend
+            .breaker
+            .release(selection.ticket);
+        None
+    }
+}
+
+enum Upload<T> {
+    /// The upstream answered (or failed) before the body finished uploading.
+    Responded(T),
+    /// The whole body was handed to the upstream connection.
+    Sent,
+    /// No body progress for the idle timeout.
+    Stalled,
+    /// The client's body ended in an error.
+    ClientFailed,
+}
+
+/// Waits for a streamed upload to finish, resetting the idle timeout on every chunk.
+async fn await_upload<F>(
+    response: &mut F,
+    progress: &UploadProgress,
+    idle: Duration,
+) -> Upload<F::Output>
+where
+    F: std::future::Future + Unpin,
+{
+    loop {
+        let notified = progress.changed();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match progress.state() {
+            UploadState::Sent => return Upload::Sent,
+            UploadState::Failed => return Upload::ClientFailed,
+            UploadState::Sending => {}
+        }
+        let chunks = progress.chunks();
+        tokio::select! {
+            output = &mut *response => return Upload::Responded(output),
+            _ = &mut notified => {}
+            _ = time::sleep(idle) => {
+                if progress.chunks() == chunks && progress.state() == UploadState::Sending {
+                    return Upload::Stalled;
+                }
+            }
+        }
     }
 }
 
@@ -508,7 +616,7 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 enum Outbound {
     Empty,
     Buffered(Bytes),
-    Streaming(Option<Incoming>),
+    Streaming(Option<Incoming>, Arc<UploadProgress>),
 }
 
 impl Outbound {
@@ -516,15 +624,26 @@ impl Outbound {
         match self {
             Self::Empty => empty(),
             Self::Buffered(bytes) => full(bytes.clone()),
-            Self::Streaming(body) => body
+            Self::Streaming(body, progress) => body
                 .take()
-                .map(|body| body.map_err(BoxError::from).boxed_unsync())
+                .map(|body| {
+                    TrackedBody::new(body, progress.clone())
+                        .map_err(BoxError::from)
+                        .boxed_unsync()
+                })
                 .unwrap_or_else(empty),
         }
     }
 
+    fn progress(&self) -> Option<Arc<UploadProgress>> {
+        match self {
+            Self::Streaming(_, progress) => Some(progress.clone()),
+            _ => None,
+        }
+    }
+
     fn replayable(&self) -> bool {
-        !matches!(self, Self::Streaming(_))
+        !matches!(self, Self::Streaming(..))
     }
 }
 

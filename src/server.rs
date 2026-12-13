@@ -166,6 +166,7 @@ impl Proxy {
         for task in background.into_iter().flatten() {
             task.abort();
         }
+        crate::accesslog::drain(Duration::from_secs(2)).await;
         Ok(())
     }
 }
@@ -256,11 +257,13 @@ async fn accept_loop(
             },
         };
         let _ = stream.set_nodelay(true);
+        // Taken before spawning so shutdown cannot miss a connection accepted just before it.
+        let token = (plane == Plane::Data).then(|| shared.connections.token());
         let shared = shared.clone();
         let builder = builder.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _token = (plane == Plane::Data).then(|| shared.connections.token());
+            let _token = token;
             let _gauge = ConnectionGauge::new(&shared, plane);
             if tls {
                 serve_tls(stream, peer, shared, builder).await;

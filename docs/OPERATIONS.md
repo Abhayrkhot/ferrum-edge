@@ -84,7 +84,7 @@ One JSON object per request on stdout:
 
 `status` 499 means the client disconnected before a response existed. `attempts` above 1 means
 the request was retried. If stdout cannot keep up, lines are dropped (never blocking requests)
-and counted in `proxy_access_log_dropped_total`.
+and counted in `proxy_access_log_dropped_total`. Queued lines are flushed on shutdown.
 
 ## Profiling
 

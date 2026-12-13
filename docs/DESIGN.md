@@ -28,6 +28,15 @@ Every stage that can refuse a request does so with a specific status and a count
 (`proxy_rejected_total{reason}`), so an operator can tell overload, rate limiting, routing and
 backend failures apart from the metrics alone.
 
+The upstream timeout bounds the wait for response headers after the request body has been sent.
+While a streamed body is still uploading, the client sets the pace: that phase is bounded by the
+same value applied as an idle timeout between body chunks, and a slow, stalled or broken upload
+is answered 408 or 400 without being counted against the backend's circuit.
+
+Routing, `X-Forwarded-Host` and `preserve_host` all use the request target's authority when
+present (absolute-form and HTTP/2 requests) and the Host header otherwise, so the host a route
+matched is the host the upstream sees.
+
 The response body is wrapped in an `Exchange` object that owns the request's admission slot,
 pool permit and backend in-flight count. They are released when the last byte is written or the
 client disconnects, not when headers are sent, so long streaming responses are accounted for
@@ -111,8 +120,11 @@ line:
    pools can retry at all. When the budget is empty the original failure is returned and
    `proxy_pool_retry_budget_exhausted_total` increments. During a full outage, retries therefore
    add at most 20% load instead of doubling it.
-3. **Retries go elsewhere.** Each attempt picks a backend this request has not tried yet, after a
-   full-jitter exponential backoff.
+3. **Retries go elsewhere, and only when they can.** The next backend is chosen before the
+   failed attempt is given up: only if an untried, available backend exists is a retry taken from
+   the budget (and counted), and only then is an upstream 5xx response discarded. With nowhere to
+   retry, for example a pool of one, the client gets the upstream's own error response. Retries
+   wait a full-jitter exponential backoff.
 
 Bodies are only retried if they can be replayed: a request body with a `Content-Length` up to
 `max_replay_body_bytes` (64 KiB by default) is buffered; anything larger or chunked is streamed
@@ -147,13 +159,19 @@ low load all traffic went to one backend.
 * **Slow clients**: `header_read_timeout_ms` closes connections that do not finish their request
   headers.
 
+Protocol upgrades (WebSocket) are requests until the `101` is sent. From then on the tunnel holds
+its backend's in-flight count, so least connections sees long-lived sockets, but neither the
+global admission slot nor the pool permit: those limits bound requests, not open tunnels.
+
 ## Health checks
 
 One task per pool probes every member concurrently on each interval, each probe bounded by
 `health_check_timeout_ms`, so a hung backend cannot delay the others. A backend goes down after
 `unhealthy_threshold` consecutive failures and comes back after `healthy_threshold` successes.
 The first probe sets the state directly; all backends are probed once before the first snapshot
-is published.
+is published. A reload restarts the checkers but keeps each pool's schedule, so frequent reloads
+cannot postpone probes. Turning checks off makes every backend eligible again regardless of the
+state recorded while they were on.
 
 ## Shutdown
 
