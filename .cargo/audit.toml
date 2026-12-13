@@ -1,0 +1,10 @@
+# cargo-audit configuration.
+[advisories]
+ignore = [
+    # quick-xml 0.26 is pulled in only by pprof's flamegraph renderer (inferno), behind the
+    # optional `profiling` feature. It parses XML the profiler itself produces, never network
+    # input, and is not compiled into default or release builds. Remove once pprof moves to a
+    # patched quick-xml.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

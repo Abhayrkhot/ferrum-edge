@@ -2,7 +2,7 @@
 name = "ferrum-edge"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Asynchronous HTTP reverse proxy with health-aware load balancing, circuit breaking, retry budgets, rate limiting and hot reload"
 repository = "https://github.com/Abhayrkhot/ferrum-edge"
 readme = "README.md"
