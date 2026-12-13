@@ -388,3 +388,169 @@ async fn pool_queue_wait_is_bounded_in_time() {
         1.0
     );
 }
+
+/// Echoes the request body after reading all of it, like most servers do.
+async fn echo_body_backend() -> Server {
+    server(|req: Request<Incoming>| async move {
+        if req.uri().path() == "/health" {
+            return text(StatusCode::OK, "ok");
+        }
+        use http_body_util::BodyExt;
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        text(StatusCode::OK, body)
+    })
+    .await
+}
+
+fn streamed_body(
+    chunks: usize,
+    gap: Duration,
+    then_stall: bool,
+) -> (Body, tokio::task::JoinHandle<()>) {
+    let (sender, receiver) =
+        tokio::sync::mpsc::channel::<Result<http_body::Frame<bytes::Bytes>, BoxError>>(1);
+    let task = tokio::spawn(async move {
+        for i in 0..chunks {
+            let chunk = bytes::Bytes::from(format!("chunk-{i};"));
+            if sender
+                .send(Ok(http_body::Frame::data(chunk)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(gap).await;
+        }
+        if then_stall {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+    let body = http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(
+        tokio_stream::wrappers::ReceiverStream::new(receiver),
+    ));
+    (body, task)
+}
+
+#[tokio::test]
+async fn slow_uploads_are_not_cut_off_by_the_upstream_timeout() {
+    let upstream = echo_body_backend().await;
+    let proxy = TestProxy::start(&format!(
+        "request_timeout_ms = 300\npassive_failure_threshold = 1\n{}",
+        backends(&[&upstream.url])
+    ))
+    .await;
+    // Six chunks 100 ms apart: the upload alone takes twice the request timeout.
+    let (body, _task) = streamed_body(6, Duration::from_millis(100), false);
+    let response = proxy
+        .client
+        .request(
+            Request::post(format!("{}/upload", proxy.url))
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    use http_body_util::BodyExt;
+    let echoed = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(echoed.len(), "chunk-0;".len() * 6);
+    let state = format!(
+        "ferrum_backend_breaker_state{{pool=\"default\",backend=\"{}\"}}",
+        upstream.url
+    );
+    assert_eq!(metric(&proxy.metrics().await, &state), 0.0);
+}
+
+#[tokio::test]
+async fn stalled_uploads_get_408_without_penalizing_the_backend() {
+    let upstream = echo_body_backend().await;
+    let proxy = TestProxy::start(&format!(
+        "request_timeout_ms = 200\npassive_failure_threshold = 1\n{}",
+        backends(&[&upstream.url])
+    ))
+    .await;
+    let (body, _task) = streamed_body(1, Duration::ZERO, true);
+    let response = proxy
+        .client
+        .request(
+            Request::post(format!("{}/upload", proxy.url))
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let metrics = proxy.metrics().await;
+    let labels = format!("pool=\"default\",backend=\"{}\"", upstream.url);
+    assert_eq!(
+        metric(
+            &metrics,
+            &format!("ferrum_backend_breaker_state{{{labels}}}")
+        ),
+        0.0
+    );
+    assert_eq!(
+        metric(
+            &metrics,
+            &format!("ferrum_backend_requests_total{{{labels},outcome=\"timeout\"}}")
+        ),
+        0.0
+    );
+    assert_eq!(
+        proxy.get("/after").await.0,
+        StatusCode::OK,
+        "the backend is still in rotation"
+    );
+}
+
+#[tokio::test]
+async fn a_single_backend_keeps_its_own_error_response_and_retry_budget() {
+    let upstream = server(|req: Request<Incoming>| async move {
+        if req.uri().path() == "/health" {
+            return text(StatusCode::OK, "ok");
+        }
+        http::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("retry-after", "7")
+            .body(full("upstream says wait"))
+            .unwrap()
+    })
+    .await;
+    let proxy = TestProxy::start(&format!(
+        "passive_failure_threshold = 0\n[retry]\non = ['connect_failure', 'gateway_error']\n{}",
+        backends(&[&upstream.url])
+    ))
+    .await;
+    for _ in 0..5 {
+        let response = proxy
+            .client
+            .request(
+                Request::get(format!("{}/x", proxy.url))
+                    .body(empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "7");
+        use http_body_util::BodyExt;
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "upstream says wait");
+    }
+    let metrics = proxy.metrics().await;
+    assert_eq!(
+        metric(
+            &metrics,
+            "ferrum_pool_retries_total{pool=\"default\",reason=\"gateway_error\"}"
+        ),
+        0.0,
+        "no retry is counted when there is nowhere to retry"
+    );
+    assert_eq!(
+        metric(
+            &metrics,
+            "ferrum_pool_retry_budget_exhausted_total{pool=\"default\"}"
+        ),
+        0.0
+    );
+}

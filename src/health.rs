@@ -10,9 +10,12 @@
 //! Active health is independent of the passive circuit breaker: a successful probe does not
 //! close an open circuit. The breaker recovers through its own half-open trial requests.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, AtomicU32, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU32, Ordering},
+    },
+    time::Duration,
 };
 
 use http::{
@@ -26,7 +29,7 @@ use tracing::info;
 use crate::{
     body,
     config::HealthSettings,
-    runtime::{Backend, Pool, stopped},
+    runtime::{Backend, Clock, Pool, stopped},
 };
 
 const UNPROBED: u8 = 0;
@@ -116,13 +119,27 @@ pub(crate) async fn probe_fresh(fresh: &[(Arc<Pool>, Arc<Backend>)]) {
     while probes.join_next().await.is_some() {}
 }
 
-pub(crate) fn spawn_checker(pool: Arc<Pool>, mut stop: watch::Receiver<bool>) {
+pub(crate) fn spawn_checker(pool: Arc<Pool>, clock: Clock, mut stop: watch::Receiver<bool>) {
     if !pool.settings.health.enabled {
         return;
     }
     tokio::spawn(async move {
         let interval = pool.settings.health.interval;
-        let mut ticker = time::interval_at(time::Instant::now() + interval, interval);
+        // Continue the schedule of the checker this one replaces (reloads restart checkers), so
+        // reloading more often than the interval cannot postpone probes indefinitely.
+        let now = clock.now_ms().max(1);
+        let anchor = match pool.state.last_probe_ms.compare_exchange(
+            0,
+            now,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            // The first checker for this pool anchors the schedule at its start.
+            Ok(_) => now,
+            Err(previous) => previous,
+        };
+        let first = interval.saturating_sub(Duration::from_millis(now.saturating_sub(anchor)));
+        let mut ticker = time::interval_at(time::Instant::now() + first, interval);
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -130,6 +147,9 @@ pub(crate) fn spawn_checker(pool: Arc<Pool>, mut stop: watch::Receiver<bool>) {
                 _ = stopped(&mut stop) => break,
                 _ = ticker.tick() => {}
             }
+            pool.state
+                .last_probe_ms
+                .store(clock.now_ms().max(1), Ordering::Release);
             let mut probes = JoinSet::new();
             for member in &pool.members {
                 probes.spawn(probe_and_record(pool.clone(), member.backend.clone()));
@@ -146,7 +166,6 @@ pub(crate) fn spawn_checker(pool: Arc<Pool>, mut stop: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn settings(healthy: u32, unhealthy: u32) -> HealthSettings {
         HealthSettings {

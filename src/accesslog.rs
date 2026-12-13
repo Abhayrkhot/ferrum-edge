@@ -30,6 +30,8 @@ const BATCH_BYTES: usize = 256 * 1024;
 
 static SINK: OnceLock<SyncSender<Vec<u8>>> = OnceLock::new();
 pub(crate) static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Lines queued but not yet written.
+static PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// One access-log record; strings are borrowed from the request's state.
 pub(crate) struct Entry<'a> {
@@ -61,8 +63,19 @@ pub(crate) fn record(entry: &Entry<'_>) {
         format_line(&mut out, entry, SystemTime::now());
         out.as_bytes().to_vec()
     });
+    PENDING.fetch_add(1, Ordering::AcqRel);
     if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = sink.try_send(line) {
+        PENDING.fetch_sub(1, Ordering::AcqRel);
         DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Waits (up to `timeout`) for queued lines to be written, so shutdown does not lose the log
+/// lines of the last requests.
+pub(crate) async fn drain(timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while PENDING.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -80,15 +93,21 @@ fn write_lines(receiver: Receiver<Vec<u8>>) {
     let mut batch = Vec::with_capacity(BATCH_BYTES);
     while let Ok(line) = receiver.recv() {
         batch.extend_from_slice(&line);
+        let mut lines = 1;
         while batch.len() < BATCH_BYTES {
             match receiver.try_recv() {
-                Ok(line) => batch.extend_from_slice(&line),
+                Ok(line) => {
+                    batch.extend_from_slice(&line);
+                    lines += 1;
+                }
                 Err(_) => break,
             }
         }
         let mut out = stdout.lock();
         let _ = out.write_all(&batch);
         let _ = out.flush();
+        drop(out);
+        PENDING.fetch_sub(lines, Ordering::AcqRel);
         batch.clear();
     }
 }

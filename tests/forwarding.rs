@@ -467,3 +467,71 @@ async fn metrics_expose_histograms_and_backend_state() {
     assert_eq!(metric(&metrics, "ferrum_config_generation"), 1.0);
     assert!(metrics.contains("# TYPE ferrum_backend_response_seconds histogram"));
 }
+
+#[tokio::test]
+async fn the_request_target_authority_wins_over_the_host_header() {
+    let upstream = server(|req: Request<Incoming>| async move {
+        let header = |name: &str| {
+            req.headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default()
+        };
+        text(
+            StatusCode::OK,
+            format!("{}|{}", header("host"), header("x-forwarded-host")),
+        )
+    })
+    .await;
+    let proxy = TestProxy::start(&format!(
+        "health_checks = false\n[[pools]]\nname = 'p'\nbackends = [{{ url = '{}' }}]\n[[routes]]\nhost = 'public.example'\npreserve_host = true\npool = 'p'\n",
+        upstream.url
+    ))
+    .await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(proxy.url.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET http://public.example/x HTTP/1.1\r\nhost: internal.example\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.ends_with("public.example|public.example"),
+        "the matched host is the one forwarded: {response}"
+    );
+}
+
+#[tokio::test]
+async fn trusted_forwarded_for_keeps_every_header_line() {
+    let upstream = server(|req: Request<Incoming>| async move {
+        let value = req
+            .headers()
+            .get("x-forwarded-for")
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        text(StatusCode::OK, value)
+    })
+    .await;
+    let proxy = TestProxy::start(&format!(
+        "health_checks = false\ntrust_forwarded_headers = true\n{}",
+        backends(&[&upstream.url])
+    ))
+    .await;
+    let response = proxy
+        .client
+        .request(
+            Request::get(format!("{}/x", proxy.url))
+                .header("x-forwarded-for", "198.51.100.1")
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "198.51.100.1, 203.0.113.7, 127.0.0.1");
+}

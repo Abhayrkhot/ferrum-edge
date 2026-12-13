@@ -2,6 +2,10 @@
 
 use std::{
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -9,6 +13,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use pin_project_lite::pin_project;
+use tokio::sync::Notify;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -83,13 +88,116 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadState {
+    Sending,
+    Sent,
+    Failed,
+}
+
+/// How far a streamed request body has been handed to the upstream connection.
+pub(crate) struct UploadProgress {
+    state: AtomicU8,
+    chunks: AtomicU64,
+    notify: Notify,
+}
+
+impl UploadProgress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicU8::new(0),
+            chunks: AtomicU64::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn state(&self) -> UploadState {
+        match self.state.load(Ordering::Acquire) {
+            0 => UploadState::Sending,
+            1 => UploadState::Sent,
+            _ => UploadState::Failed,
+        }
+    }
+
+    pub fn chunks(&self) -> u64 {
+        self.chunks.load(Ordering::Acquire)
+    }
+
+    /// Resolves after the next chunk or state change.
+    pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    fn chunk(&self) {
+        self.chunks.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    fn finish(&self, state: UploadState) {
+        let value = if state == UploadState::Sent { 1 } else { 2 };
+        if self
+            .state
+            .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+pin_project! {
+    /// Reports upload progress of a streamed request body.
+    pub(crate) struct TrackedBody<B> {
+        #[pin]
+        inner: B,
+        progress: Arc<UploadProgress>,
+    }
+}
+
+impl<B> TrackedBody<B> {
+    pub fn new(inner: B, progress: Arc<UploadProgress>) -> Self {
+        Self { inner, progress }
+    }
+}
+
+impl<B> Body for TrackedBody<B>
+where
+    B: Body<Data = Bytes>,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let frame = ready!(this.inner.poll_frame(cx));
+        match &frame {
+            Some(Ok(_)) => this.progress.chunk(),
+            Some(Err(_)) => this.progress.finish(UploadState::Failed),
+            None => this.progress.finish(UploadState::Sent),
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let end = self.inner.is_end_stream();
+        if end {
+            self.progress.finish(UploadState::Sent);
+        }
+        end
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct Probe {
         bytes: Arc<AtomicUsize>,
@@ -122,5 +230,38 @@ mod tests {
         assert_eq!(collected, "hello world");
         assert_eq!(bytes.load(Ordering::Relaxed), 11);
         assert!(dropped.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn tracked_bodies_report_chunks_completion_and_failure() {
+        let progress = UploadProgress::new();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(4);
+        let body = TrackedBody::new(
+            http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            progress.clone(),
+        );
+        sender
+            .send(Ok(Frame::data(Bytes::from_static(b"a"))))
+            .await
+            .unwrap();
+        sender
+            .send(Ok(Frame::data(Bytes::from_static(b"b"))))
+            .await
+            .unwrap();
+        drop(sender);
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(collected, "ab");
+        assert_eq!(progress.chunks(), 2);
+        assert_eq!(progress.state(), UploadState::Sent);
+
+        let failing = UploadProgress::new();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(1);
+        let body = TrackedBody::new(
+            http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            failing.clone(),
+        );
+        sender.send(Err("client went away".into())).await.unwrap();
+        assert!(body.collect().await.is_err());
+        assert_eq!(failing.state(), UploadState::Failed);
     }
 }

@@ -241,3 +241,54 @@ async fn admin_reload_rereads_the_config_file() {
     std::fs::remove_file(&path).unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn disabling_health_checks_by_reload_restores_down_backends() {
+    let upstream = server(|req: Request<Incoming>| async move {
+        if req.uri().path() == "/health" {
+            return text(StatusCode::SERVICE_UNAVAILABLE, "flapping check");
+        }
+        text(StatusCode::OK, "serving")
+    })
+    .await;
+    let proxy = TestProxy::start(&pool(&[&upstream.url], "")).await;
+    assert_eq!(proxy.get("/x").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    proxy
+        .reload(&pool(&[&upstream.url], "health_checks = false"))
+        .await
+        .unwrap();
+    assert_eq!(proxy.get("/x").await, (StatusCode::OK, "serving".into()));
+    assert_eq!(proxy.admin_get("/_proxy/ready").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn frequent_reloads_do_not_postpone_health_checks() {
+    let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let state = healthy.clone();
+    let upstream = server(move |req: Request<Incoming>| {
+        let state = state.clone();
+        async move {
+            if req.uri().path() == "/health" && !state.load(Ordering::Relaxed) {
+                return text(StatusCode::SERVICE_UNAVAILABLE, "down");
+            }
+            text(StatusCode::OK, "ok")
+        }
+    })
+    .await;
+    let config = pool(
+        &[&upstream.url],
+        "health_check_interval_ms = 200\nunhealthy_threshold = 1",
+    );
+    let proxy = TestProxy::start(&config).await;
+    healthy.store(false, Ordering::Relaxed);
+    // Reload every 50 ms, four times per check interval, for a second.
+    for _ in 0..20 {
+        proxy.reload(&config).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        proxy.get("/x").await.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the backend was probed and marked down despite constant reloads"
+    );
+}

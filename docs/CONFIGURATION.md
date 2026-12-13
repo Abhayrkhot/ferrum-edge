@@ -73,7 +73,7 @@ top-level `backends` and an explicit pool named `default` is an error.
 |---|---|---|
 | `load_balancing` | `round_robin` | `round_robin`, `weighted_round_robin`, `least_connections`, `power_of_two_choices` |
 | `protocol` | `http1` | `http2` speaks h2c to `http://` and ALPN h2 to `https://` backends |
-| `request_timeout_ms` | `5000` | time for the upstream to return response headers |
+| `request_timeout_ms` | `5000` | time for the upstream to return response headers once the request body is sent; while a streamed body uploads it bounds the gap between body chunks instead (a stalled upload gets 408 and is not counted against the backend) |
 | `connect_timeout_ms` | `min(1000, request_timeout_ms)` | TCP connect timeout |
 | `max_idle_connections_per_backend` | `512` | pooled keep-alive connections per backend; `0` disables pooling |
 | `idle_connection_timeout_ms` | `30000` | close pooled connections idle this long |
@@ -127,11 +127,11 @@ request goes to the pool named `default` (or the only pool).
 | `strip_prefix` | `false` | remove the matched prefix before forwarding |
 | `prefix_rewrite` | none | replace the matched prefix, e.g. `/v2` to `/api` |
 | `timeout_ms` | pool's | overrides `request_timeout_ms` |
-| `preserve_host` | `false` | forward the client's Host instead of the backend authority |
+| `preserve_host` | `false` | forward the client's host (the request target's authority, else the Host header) instead of the backend authority; not allowed for `http2` pools |
 | `rate_limit` | none | `{ requests_per_second = 100.0, burst = 200, key = "client_ip" }` |
 
-Rate-limit keys: `client_ip` (the right-most `X-Forwarded-For` entry when forwarded headers are
-trusted, else the TCP peer), `route` (one bucket for the route), or `header:<name>` (for example
+Rate-limit keys: `client_ip` (the right-most entry of the last `X-Forwarded-For` line when
+forwarded headers are trusted, else the TCP peer), `route` (one bucket for the route), or `header:<name>` (for example
 `header:x-api-key`; requests without the header share one bucket). `burst` defaults to one second
 of traffic.
 
@@ -140,7 +140,7 @@ of traffic.
 | header | upstream request | response |
 |---|---|---|
 | `Host` | backend authority (or the client's with `preserve_host`) | |
-| `X-Forwarded-For` | client address (appended when trusted) | |
+| `X-Forwarded-For` | client address (appended to all existing lines when trusted) | |
 | `X-Forwarded-Proto`, `X-Forwarded-Host` | `http`/`https` and the original Host | |
 | `X-Request-Id` | the client's if valid, else the trace id | echoed |
 | `traceparent` | same trace, the proxy's span as parent | |

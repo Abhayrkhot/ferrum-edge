@@ -77,7 +77,7 @@ fn status(shared: &Shared) -> serde_json::Value {
                     json!({
                         "url": backend.url,
                         "weight": member.weight,
-                        "healthy": backend.health.is_up(),
+                        "healthy": backend.is_healthy(&pool.settings),
                         "available": backend.is_available(now_ms, &pool.settings),
                         "breaker": format!("{:?}", backend.breaker.state(now_ms)).to_lowercase(),
                         "active_requests": backend.active.load(Ordering::Relaxed),
@@ -422,7 +422,7 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         &mut out,
         "ferrum_backend_up",
         "1 when the backend passes active health checks.",
-        &|_, member| u64::from(member.backend.health.is_up()),
+        &|pool, member| u64::from(member.backend.is_healthy(&pool.settings)),
     );
     backend_gauge(
         &mut out,
