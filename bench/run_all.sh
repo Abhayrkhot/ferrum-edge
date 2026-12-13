@@ -4,6 +4,8 @@
 # machine to go quiet. Results land in bench/results/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Non-interactive shells (nohup, ssh) may not have rustup's environment.
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 cargo build --release --locked --features mimalloc
 cp target/release/http-reverse-proxy target/release/proxy-mimalloc
 cargo build --release --locked
