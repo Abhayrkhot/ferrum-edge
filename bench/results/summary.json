@@ -1,0 +1,655 @@
+{
+  "throughput": {
+    "64": {
+      "direct": {
+        "rps": 467756.49,
+        "rps_min": 387346.55,
+        "rps_max": 492039.55,
+        "vs_nginx": 2.156384554627597,
+        "cpu_us_per_request": null,
+        "rss_kib": null,
+        "rounds": 5
+      },
+      "hyper-forward": {
+        "rps": 164554.71,
+        "rps_min": 102423.78,
+        "rps_max": 187261.07,
+        "vs_nginx": 0.7586067593315987,
+        "cpu_us_per_request": 23.68432770268903,
+        "rss_kib": 19736,
+        "rounds": 5
+      },
+      "proxy": {
+        "rps": 152656.41,
+        "rps_min": 131761.15,
+        "rps_max": 160027.38,
+        "vs_nginx": 0.7037549060813626,
+        "cpu_us_per_request": 26.007382572000143,
+        "rss_kib": 29976,
+        "rounds": 5
+      },
+      "proxy-mimalloc": {
+        "rps": 153091.46,
+        "rps_min": 132183.81,
+        "rps_max": 153687.5,
+        "vs_nginx": 0.7057605118197047,
+        "cpu_us_per_request": 25.944835282889965,
+        "rss_kib": 43948,
+        "rounds": 5
+      },
+      "nginx": {
+        "rps": 216917.01,
+        "rps_min": 193706.22,
+        "rps_max": 217455.6,
+        "vs_nginx": 1.0,
+        "cpu_us_per_request": 18.264913071292714,
+        "rss_kib": 119732,
+        "rounds": 5
+      }
+    },
+    "1024": {
+      "direct": {
+        "rps": 432786.98,
+        "rps_min": 338604.27,
+        "rps_max": 462438.43,
+        "vs_nginx": 2.2540083416441976,
+        "cpu_us_per_request": null,
+        "rss_kib": null,
+        "rounds": 5
+      },
+      "hyper-forward": {
+        "rps": 153523.73,
+        "rps_min": 130895.65,
+        "rps_max": 170732.35,
+        "vs_nginx": 0.7995706526576459,
+        "cpu_us_per_request": 25.548104025214865,
+        "rss_kib": 19876,
+        "rounds": 5
+      },
+      "proxy": {
+        "rps": 140188.44,
+        "rps_min": 103102.78,
+        "rps_max": 141983.67,
+        "vs_nginx": 0.7301188061666899,
+        "cpu_us_per_request": 28.147024012870464,
+        "rss_kib": 30496,
+        "rounds": 5
+      },
+      "proxy-mimalloc": {
+        "rps": 138155.05,
+        "rps_min": 115225.98,
+        "rps_max": 150714.82,
+        "vs_nginx": 0.71952865851064,
+        "cpu_us_per_request": 28.55521325517377,
+        "rss_kib": 43100,
+        "rounds": 5
+      },
+      "nginx": {
+        "rps": 192007.71,
+        "rps_min": 176398.66,
+        "rps_max": 210867.91,
+        "vs_nginx": 1.0,
+        "cpu_us_per_request": 19.715616740719707,
+        "rss_kib": 119736,
+        "rounds": 5
+      },
+      "proxy-access-log": {
+        "rps": 121564.01,
+        "rps_min": 109078.29,
+        "rps_max": 124661.0,
+        "vs_nginx": 0.6331204616731276,
+        "cpu_us_per_request": 30.077239710504514,
+        "rss_kib": 32808,
+        "rounds": 5
+      },
+      "nginx-access-log": {
+        "rps": 201925.11,
+        "rps_min": 189653.83,
+        "rps_max": 208234.51,
+        "vs_nginx": 1.0516510508874877,
+        "cpu_us_per_request": 19.1049051860552,
+        "rss_kib": 119432,
+        "rounds": 5
+      }
+    },
+    "16384": {
+      "direct": {
+        "rps": 322769.36,
+        "rps_min": 284687.23,
+        "rps_max": 374847.3,
+        "vs_nginx": 2.4298934780526964,
+        "cpu_us_per_request": null,
+        "rss_kib": null,
+        "rounds": 5
+      },
+      "hyper-forward": {
+        "rps": 125220.47,
+        "rps_min": 118863.22,
+        "rps_max": 134485.89,
+        "vs_nginx": 0.9426929599875693,
+        "cpu_us_per_request": 31.458553236405734,
+        "rss_kib": 30080,
+        "rounds": 5
+      },
+      "proxy": {
+        "rps": 112433.99,
+        "rps_min": 107309.47,
+        "rps_max": 120214.22,
+        "vs_nginx": 0.8464329421245007,
+        "cpu_us_per_request": 35.17233615178143,
+        "rss_kib": 40352,
+        "rounds": 5
+      },
+      "proxy-mimalloc": {
+        "rps": 108730.54,
+        "rps_min": 70698.57,
+        "rps_max": 118632.27,
+        "vs_nginx": 0.8185523867914472,
+        "cpu_us_per_request": 35.58680217683365,
+        "rss_kib": 54232,
+        "rounds": 5
+      },
+      "nginx": {
+        "rps": 132832.72,
+        "rps_min": 126852.66,
+        "rps_max": 150303.73,
+        "vs_nginx": 1.0,
+        "cpu_us_per_request": 28.87657889721939,
+        "rss_kib": 119788,
+        "rounds": 5
+      }
+    },
+    "262144": {
+      "direct": {
+        "rps": 53087.5,
+        "rps_min": 44590.12,
+        "rps_max": 59353.04,
+        "vs_nginx": 4.794609625977549,
+        "cpu_us_per_request": null,
+        "rss_kib": null,
+        "rounds": 5
+      },
+      "hyper-forward": {
+        "rps": 23951.48,
+        "rps_min": 19733.8,
+        "rps_max": 25502.32,
+        "vs_nginx": 2.16318335887749,
+        "cpu_us_per_request": 165.91432161083378,
+        "rss_kib": 111808,
+        "rounds": 5
+      },
+      "proxy": {
+        "rps": 23360.63,
+        "rps_min": 22780.05,
+        "rps_max": 24370.76,
+        "vs_nginx": 2.109820606864138,
+        "cpu_us_per_request": 168.848264504254,
+        "rss_kib": 126112,
+        "rounds": 5
+      },
+      "proxy-mimalloc": {
+        "rps": 22916.1,
+        "rps_min": 21739.16,
+        "rps_max": 24484.41,
+        "vs_nginx": 2.069672778900195,
+        "cpu_us_per_request": 172.98080026518488,
+        "rss_kib": 185116,
+        "rounds": 5
+      },
+      "nginx": {
+        "rps": 11072.33,
+        "rps_min": 10883.37,
+        "rps_max": 12299.55,
+        "vs_nginx": 1.0,
+        "cpu_us_per_request": 358.1575342875428,
+        "rss_kib": 123532,
+        "rounds": 5
+      }
+    }
+  },
+  "latency": {
+    "1024": {
+      "direct": {
+        "p50_ms": 0.93,
+        "p90_ms": 1.54,
+        "p99_ms": 2.02,
+        "p999_ms": 2.69,
+        "p9999_ms": 3.78,
+        "rounds": 5
+      },
+      "hyper-forward": {
+        "p50_ms": 1.08,
+        "p90_ms": 1.76,
+        "p99_ms": 2.63,
+        "p999_ms": 5.75,
+        "p9999_ms": 7.09,
+        "rounds": 5
+      },
+      "proxy": {
+        "p50_ms": 1.11,
+        "p90_ms": 1.82,
+        "p99_ms": 2.62,
+        "p999_ms": 4.51,
+        "p9999_ms": 6.35,
+        "rounds": 5
+      },
+      "proxy-mimalloc": {
+        "p50_ms": 1.06,
+        "p90_ms": 1.77,
+        "p99_ms": 2.47,
+        "p999_ms": 4.21,
+        "p9999_ms": 6.53,
+        "rounds": 5
+      },
+      "nginx": {
+        "p50_ms": 1.0,
+        "p90_ms": 1.67,
+        "p99_ms": 2.26,
+        "p999_ms": 3.62,
+        "p9999_ms": 4.97,
+        "rounds": 5
+      }
+    },
+    "16384": {
+      "direct": {
+        "p50_ms": 0.93,
+        "p90_ms": 1.53,
+        "p99_ms": 2.02,
+        "p999_ms": 3.13,
+        "p9999_ms": 4.93,
+        "rounds": 5
+      },
+      "hyper-forward": {
+        "p50_ms": 1.1,
+        "p90_ms": 1.84,
+        "p99_ms": 3.35,
+        "p999_ms": 6.04,
+        "p9999_ms": 8.68,
+        "rounds": 5
+      },
+      "proxy": {
+        "p50_ms": 1.14,
+        "p90_ms": 1.91,
+        "p99_ms": 2.87,
+        "p999_ms": 5.11,
+        "p9999_ms": 6.51,
+        "rounds": 5
+      },
+      "proxy-mimalloc": {
+        "p50_ms": 1.15,
+        "p90_ms": 1.92,
+        "p99_ms": 2.91,
+        "p999_ms": 5.99,
+        "p9999_ms": 8.3,
+        "rounds": 5
+      },
+      "nginx": {
+        "p50_ms": 1.01,
+        "p90_ms": 1.68,
+        "p99_ms": 2.53,
+        "p999_ms": 5.8,
+        "p9999_ms": 8.24,
+        "rounds": 5
+      }
+    }
+  },
+  "failover": {
+    "crash": {
+      "naive": {
+        "success_rate": 0.8888222222222222,
+        "window_success_rate": 0.6666666666666666,
+        "failed": 25015,
+        "impact_seconds": 15,
+        "p99_ms": 4.335,
+        "p999_ms": 5.803,
+        "rounds": 3
+      },
+      "health": {
+        "success_rate": 0.9861111111111112,
+        "window_success_rate": 0.9583733333333333,
+        "failed": 3125,
+        "impact_seconds": 2,
+        "p99_ms": 4.283,
+        "p999_ms": 5.727,
+        "rounds": 3
+      },
+      "health-breaker": {
+        "success_rate": 0.9999777777777777,
+        "window_success_rate": 0.99996,
+        "failed": 5,
+        "impact_seconds": 0,
+        "p99_ms": 4.247,
+        "p999_ms": 5.763,
+        "rounds": 3
+      },
+      "full": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.343,
+        "p999_ms": 5.811,
+        "rounds": 3
+      },
+      "nginx": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.191,
+        "p999_ms": 5.643,
+        "rounds": 3
+      },
+      "nginx-tuned": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.139,
+        "p999_ms": 5.639,
+        "rounds": 3
+      }
+    },
+    "hang": {
+      "naive": {
+        "success_rate": 0.8906488888888889,
+        "window_success_rate": 0.672,
+        "failed": 24604,
+        "impact_seconds": 15,
+        "p99_ms": 58.111,
+        "p999_ms": 153.599,
+        "rounds": 3
+      },
+      "health": {
+        "success_rate": 0.9841422222222223,
+        "window_success_rate": 0.9524533333333334,
+        "failed": 3568,
+        "impact_seconds": 3,
+        "p99_ms": 45.183,
+        "p999_ms": 100.735,
+        "rounds": 3
+      },
+      "health-breaker": {
+        "success_rate": 0.9977244444444444,
+        "window_success_rate": 0.9931866666666667,
+        "failed": 512,
+        "impact_seconds": 1,
+        "p99_ms": 4.375,
+        "p999_ms": 16.543,
+        "rounds": 3
+      },
+      "full": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.539,
+        "p999_ms": 264.191,
+        "rounds": 3
+      },
+      "nginx": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.335,
+        "p999_ms": 253.823,
+        "rounds": 3
+      },
+      "nginx-tuned": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.375,
+        "p999_ms": 253.951,
+        "rounds": 3
+      }
+    },
+    "errors": {
+      "naive": {
+        "success_rate": 0.8888088888888889,
+        "window_success_rate": 0.66684,
+        "failed": 25018,
+        "impact_seconds": 15,
+        "p99_ms": 4.355,
+        "p999_ms": 5.891,
+        "rounds": 3
+      },
+      "health": {
+        "success_rate": 0.8887955555555556,
+        "window_success_rate": 0.6667733333333333,
+        "failed": 25021,
+        "impact_seconds": 15,
+        "p99_ms": 4.215,
+        "p999_ms": 5.827,
+        "rounds": 3
+      },
+      "health-breaker": {
+        "success_rate": 0.9999511111111111,
+        "window_success_rate": 0.9998533333333334,
+        "failed": 11,
+        "impact_seconds": 0,
+        "p99_ms": 4.275,
+        "p999_ms": 5.795,
+        "rounds": 3
+      },
+      "full": {
+        "success_rate": 0.99996,
+        "window_success_rate": 0.99988,
+        "failed": 9,
+        "impact_seconds": 0,
+        "p99_ms": 4.319,
+        "p999_ms": 5.703,
+        "rounds": 3
+      },
+      "nginx": {
+        "success_rate": 0.8888,
+        "window_success_rate": 0.6669466666666667,
+        "failed": 25020,
+        "impact_seconds": 15,
+        "p99_ms": 4.151,
+        "p999_ms": 5.599,
+        "rounds": 3
+      },
+      "nginx-tuned": {
+        "success_rate": 1.0,
+        "window_success_rate": 1.0,
+        "failed": 0,
+        "impact_seconds": 0,
+        "p99_ms": 4.123,
+        "p999_ms": 5.527,
+        "rounds": 3
+      }
+    }
+  },
+  "balancing": {
+    "2700": {
+      "round_robin": {
+        "p50_ms": 5.459,
+        "p99_ms": 19.263,
+        "p999_ms": 20.143,
+        "success_rate": 1.0,
+        "slow_share": 0.3333333333333333,
+        "rounds": 3
+      },
+      "weighted_round_robin": {
+        "p50_ms": 4.911,
+        "p99_ms": 18.367,
+        "p999_ms": 19.663,
+        "success_rate": 1.0,
+        "slow_share": 0.09090909090909091,
+        "rounds": 3
+      },
+      "least_connections": {
+        "p50_ms": 4.915,
+        "p99_ms": 17.343,
+        "p999_ms": 19.391,
+        "success_rate": 1.0,
+        "slow_share": 0.050101010101010104,
+        "rounds": 3
+      },
+      "power_of_two_choices": {
+        "p50_ms": 4.907,
+        "p99_ms": 17.423,
+        "p999_ms": 19.471,
+        "success_rate": 1.0,
+        "slow_share": 0.05077441077441078,
+        "rounds": 3
+      },
+      "nginx": {
+        "p50_ms": 5.391,
+        "p99_ms": 19.199,
+        "p999_ms": 20.063,
+        "success_rate": 1.0,
+        "slow_share": 0.33332210998877665,
+        "rounds": 3
+      },
+      "nginx-least-conn": {
+        "p50_ms": 5.027,
+        "p99_ms": 18.767,
+        "p999_ms": 19.807,
+        "success_rate": 1.0,
+        "slow_share": 0.16336700336700336,
+        "rounds": 3
+      }
+    },
+    "3600": {
+      "round_robin": {
+        "p50_ms": 5.491,
+        "p99_ms": 403.967,
+        "p999_ms": 414.975,
+        "success_rate": 1.0,
+        "slow_share": 0.3333333333333333,
+        "rounds": 3
+      },
+      "weighted_round_robin": {
+        "p50_ms": 4.959,
+        "p99_ms": 18.319,
+        "p999_ms": 19.615,
+        "success_rate": 1.0,
+        "slow_share": 0.09090909090909091,
+        "rounds": 3
+      },
+      "least_connections": {
+        "p50_ms": 4.899,
+        "p99_ms": 16.863,
+        "p999_ms": 19.375,
+        "success_rate": 1.0,
+        "slow_share": 0.039991582491582495,
+        "rounds": 3
+      },
+      "power_of_two_choices": {
+        "p50_ms": 4.875,
+        "p99_ms": 17.087,
+        "p999_ms": 19.423,
+        "success_rate": 1.0,
+        "slow_share": 0.042272727272727274,
+        "rounds": 3
+      },
+      "nginx": {
+        "p50_ms": 5.439,
+        "p99_ms": 407.039,
+        "p999_ms": 417.791,
+        "success_rate": 1.0,
+        "slow_share": 0.33331649831649834,
+        "rounds": 3
+      },
+      "nginx-least-conn": {
+        "p50_ms": 5.019,
+        "p99_ms": 18.767,
+        "p999_ms": 19.823,
+        "success_rate": 1.0,
+        "slow_share": 0.15914141414141414,
+        "rounds": 3
+      }
+    }
+  },
+  "overload": {
+    "proxy-unbounded": {
+      "goodput_rps": 5728.576692947571,
+      "p50_ms": 10141.695,
+      "p99_ms": 20070.399,
+      "shed_fraction": 0.0,
+      "timeout_fraction": 0.0,
+      "rounds": 3
+    },
+    "proxy-shed": {
+      "goodput_rps": 5611.414806773631,
+      "p50_ms": 22.495,
+      "p99_ms": 25.039,
+      "shed_fraction": 0.4150138888888889,
+      "timeout_fraction": 0.0,
+      "rounds": 3
+    },
+    "nginx": {
+      "goodput_rps": 5725.556229751068,
+      "p50_ms": 10158.079,
+      "p99_ms": 20103.167,
+      "shed_fraction": 0.0,
+      "timeout_fraction": 0.0,
+      "rounds": 3
+    }
+  },
+  "reload": {
+    "steady": {
+      "sent": 400000,
+      "failed": 0,
+      "success_rate": 1.0,
+      "p99_ms": 4.523,
+      "p999_ms": 5.979,
+      "reloads": 0,
+      "rounds": 3
+    },
+    "reloading": {
+      "sent": 400000,
+      "failed": 0,
+      "success_rate": 1.0,
+      "p99_ms": 4.439,
+      "p999_ms": 6.183,
+      "reloads": 157,
+      "rounds": 3
+    }
+  },
+  "pooling": {
+    "proxy-pooled": {
+      "p50_ms": 0.8,
+      "p99_ms": 1.736,
+      "connections": 5,
+      "rounds": 3
+    },
+    "proxy-no-pool": {
+      "p50_ms": 0.87,
+      "p99_ms": 1.988,
+      "connections": 15010,
+      "rounds": 3
+    },
+    "nginx-keepalive": {
+      "p50_ms": 0.761,
+      "p99_ms": 1.588,
+      "connections": 18,
+      "rounds": 3
+    },
+    "nginx-no-keepalive": {
+      "p50_ms": 0.927,
+      "p99_ms": 2.015,
+      "connections": 15001,
+      "rounds": 3
+    }
+  },
+  "soak": {
+    "duration_s": 1200,
+    "sent": 12000000,
+    "success_rate": 1.0,
+    "p99_ms": 6.547,
+    "rss_start_kib": 16288,
+    "rss_half_kib": 26712,
+    "rss_late_kib": 27608,
+    "rss_end_kib": 27656,
+    "rss_max_kib": 27656,
+    "fds_max": 358,
+    "access_log_dropped": 0.0,
+    "inflight_after": 0.0,
+    "connections_after": 0.0
+  }
+}

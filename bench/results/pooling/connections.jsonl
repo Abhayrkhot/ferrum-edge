@@ -1,3 +1,12 @@
-{"contender":"proxy-pooled","round":1,"upstream_connections":7}
-{"contender":"proxy-no-pool","round":1,"upstream_connections":15009}
-{"contender":"nginx-keepalive","round":1,"upstream_connections":18}
+{"contender":"proxy-pooled","round":1,"upstream_connections":5}
+{"contender":"proxy-no-pool","round":1,"upstream_connections":15010}
+{"contender":"nginx-keepalive","round":1,"upstream_connections":19}
+{"contender":"nginx-no-keepalive","round":1,"upstream_connections":15001}
+{"contender":"proxy-pooled","round":2,"upstream_connections":5}
+{"contender":"proxy-no-pool","round":2,"upstream_connections":15010}
+{"contender":"nginx-keepalive","round":2,"upstream_connections":18}
+{"contender":"nginx-no-keepalive","round":2,"upstream_connections":15001}
+{"contender":"proxy-pooled","round":3,"upstream_connections":5}
+{"contender":"proxy-no-pool","round":3,"upstream_connections":15010}
+{"contender":"nginx-keepalive","round":3,"upstream_connections":18}
+{"contender":"nginx-no-keepalive","round":3,"upstream_connections":15001}

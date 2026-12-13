@@ -1,0 +1,201 @@
+# HELP proxy_build_info Build information.
+# TYPE proxy_build_info gauge
+proxy_build_info{version="0.2.0"} 1
+# HELP proxy_config_generation Generation of the active configuration snapshot.
+# TYPE proxy_config_generation gauge
+proxy_config_generation 1
+# HELP proxy_config_reloads_total Configuration reload attempts by result.
+# TYPE proxy_config_reloads_total counter
+proxy_config_reloads_total{result="success"} 0
+proxy_config_reloads_total{result="failure"} 0
+# HELP proxy_draining 1 while the proxy is shutting down.
+# TYPE proxy_draining gauge
+proxy_draining 0
+# HELP proxy_requests_total Requests received on the data plane.
+# TYPE proxy_requests_total counter
+proxy_requests_total 12000000
+# HELP proxy_inflight_requests Requests currently being handled, including streaming responses.
+# TYPE proxy_inflight_requests gauge
+proxy_inflight_requests 0
+# HELP proxy_available_capacity Free slots under max_concurrent_requests.
+# TYPE proxy_available_capacity gauge
+proxy_available_capacity 10000
+# HELP proxy_rejected_total Requests answered by the proxy without reaching an upstream, by reason.
+# TYPE proxy_rejected_total counter
+proxy_rejected_total{reason="global_overload"} 0
+proxy_rejected_total{reason="pool_queue_full"} 0
+proxy_rejected_total{reason="pool_queue_timeout"} 0
+proxy_rejected_total{reason="rate_limited"} 0
+proxy_rejected_total{reason="no_route"} 0
+proxy_rejected_total{reason="no_healthy_backend"} 0
+proxy_rejected_total{reason="bad_request"} 0
+# HELP proxy_connections_active Open downstream connections.
+# TYPE proxy_connections_active gauge
+proxy_connections_active 0
+# HELP proxy_connections_total Downstream connections accepted.
+# TYPE proxy_connections_total counter
+proxy_connections_total 1381
+# HELP proxy_tls_handshake_failures_total Downstream TLS handshakes that failed or timed out.
+# TYPE proxy_tls_handshake_failures_total counter
+proxy_tls_handshake_failures_total 0
+# HELP proxy_upgrades_total Protocol upgrades (e.g. WebSocket) tunneled.
+# TYPE proxy_upgrades_total counter
+proxy_upgrades_total 0
+# HELP proxy_upgrades_active Open upgraded tunnels.
+# TYPE proxy_upgrades_active gauge
+proxy_upgrades_active 0
+# HELP proxy_access_log_dropped_total Access-log lines dropped because the writer could not keep up.
+# TYPE proxy_access_log_dropped_total counter
+proxy_access_log_dropped_total 0
+# HELP proxy_rate_limit_table_full_total Requests admitted untracked because a rate-limit key table was full.
+# TYPE proxy_rate_limit_table_full_total counter
+proxy_rate_limit_table_full_total 0
+# HELP proxy_route_responses_total Responses by route and status class.
+# TYPE proxy_route_responses_total counter
+proxy_route_responses_total{route="route-0",code="1xx"} 0
+proxy_route_responses_total{route="route-0",code="2xx"} 12000000
+proxy_route_responses_total{route="route-0",code="3xx"} 0
+proxy_route_responses_total{route="route-0",code="4xx"} 0
+proxy_route_responses_total{route="route-0",code="5xx"} 0
+# HELP proxy_route_request_duration_seconds Time from request arrival to the end of the response body.
+# TYPE proxy_route_request_duration_seconds histogram
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.0005"} 0
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.001"} 0
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.0025"} 4608739
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.005"} 11912515
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.01"} 11999797
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.025"} 11999999
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.05"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.1"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.25"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="0.5"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="1"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="2.5"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="5"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="10"} 12000000
+proxy_route_request_duration_seconds_bucket{route="route-0",le="+Inf"} 12000000
+proxy_route_request_duration_seconds_sum{route="route-0"} 33423.225206
+proxy_route_request_duration_seconds_count{route="route-0"} 12000000
+# HELP proxy_pool_retries_total Retries attempted, by pool and failure class.
+# TYPE proxy_pool_retries_total counter
+proxy_pool_retries_total{pool="default",reason="connect_failure"} 0
+proxy_pool_retries_total{pool="default",reason="reset"} 0
+proxy_pool_retries_total{pool="default",reason="timeout"} 0
+proxy_pool_retries_total{pool="default",reason="gateway_error"} 0
+# HELP proxy_pool_retry_budget_exhausted_total Retries skipped because the retry budget was spent.
+# TYPE proxy_pool_retry_budget_exhausted_total counter
+proxy_pool_retry_budget_exhausted_total{pool="default"} 0
+# HELP proxy_pool_no_healthy_backend_total Requests that found no available backend.
+# TYPE proxy_pool_no_healthy_backend_total counter
+proxy_pool_no_healthy_backend_total{pool="default"} 0
+# HELP proxy_pool_queue_full_total Requests shed because the pool queue was full.
+# TYPE proxy_pool_queue_full_total counter
+proxy_pool_queue_full_total{pool="default"} 0
+# HELP proxy_pool_queue_timeout_total Requests shed after waiting queue_timeout_ms.
+# TYPE proxy_pool_queue_timeout_total counter
+proxy_pool_queue_timeout_total{pool="default"} 0
+# HELP proxy_pool_queue_depth Requests waiting for a pool slot.
+# TYPE proxy_pool_queue_depth gauge
+# HELP proxy_pool_available_slots Free slots under the pool's max_concurrent_requests.
+# TYPE proxy_pool_available_slots gauge
+# HELP proxy_backend_up 1 when the backend passes active health checks.
+# TYPE proxy_backend_up gauge
+proxy_backend_up{pool="default",backend="http://127.0.0.1:19001"} 1
+proxy_backend_up{pool="default",backend="http://127.0.0.1:19002"} 1
+proxy_backend_up{pool="default",backend="http://127.0.0.1:19003"} 1
+# HELP proxy_backend_available 1 when the backend can be selected (healthy and circuit admits).
+# TYPE proxy_backend_available gauge
+proxy_backend_available{pool="default",backend="http://127.0.0.1:19001"} 1
+proxy_backend_available{pool="default",backend="http://127.0.0.1:19002"} 1
+proxy_backend_available{pool="default",backend="http://127.0.0.1:19003"} 1
+# HELP proxy_backend_breaker_state Circuit state: 0 closed, 1 open, 2 half-open.
+# TYPE proxy_backend_breaker_state gauge
+proxy_backend_breaker_state{pool="default",backend="http://127.0.0.1:19001"} 0
+proxy_backend_breaker_state{pool="default",backend="http://127.0.0.1:19002"} 0
+proxy_backend_breaker_state{pool="default",backend="http://127.0.0.1:19003"} 0
+# HELP proxy_backend_active_requests Requests and tunnels in flight to the backend.
+# TYPE proxy_backend_active_requests gauge
+proxy_backend_active_requests{pool="default",backend="http://127.0.0.1:19001"} 0
+proxy_backend_active_requests{pool="default",backend="http://127.0.0.1:19002"} 0
+proxy_backend_active_requests{pool="default",backend="http://127.0.0.1:19003"} 0
+# HELP proxy_backend_weight Configured weight.
+# TYPE proxy_backend_weight gauge
+proxy_backend_weight{pool="default",backend="http://127.0.0.1:19001"} 1
+proxy_backend_weight{pool="default",backend="http://127.0.0.1:19002"} 1
+proxy_backend_weight{pool="default",backend="http://127.0.0.1:19003"} 1
+# HELP proxy_backend_requests_total Upstream attempts by outcome.
+# TYPE proxy_backend_requests_total counter
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19001",outcome="success"} 3988398
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19001",outcome="http_5xx"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19001",outcome="connect_error"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19001",outcome="reset"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19001",outcome="timeout"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19002",outcome="success"} 3989864
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19002",outcome="http_5xx"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19002",outcome="connect_error"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19002",outcome="reset"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19002",outcome="timeout"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19003",outcome="success"} 4021738
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19003",outcome="http_5xx"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19003",outcome="connect_error"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19003",outcome="reset"} 0
+proxy_backend_requests_total{pool="default",backend="http://127.0.0.1:19003",outcome="timeout"} 0
+# HELP proxy_backend_response_seconds Time from sending a request upstream to receiving response headers.
+# TYPE proxy_backend_response_seconds histogram
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.0005"} 0
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.001"} 0
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.0025"} 1541415
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.005"} 3960107
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.01"} 3988334
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.025"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.05"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.1"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.25"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="0.5"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="1"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="2.5"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="5"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="10"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19001",le="+Inf"} 3988398
+proxy_backend_response_seconds_sum{pool="default",backend="http://127.0.0.1:19001"} 11066.228209
+proxy_backend_response_seconds_count{pool="default",backend="http://127.0.0.1:19001"} 3988398
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.0005"} 0
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.001"} 0
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.0025"} 1570950
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.005"} 3958276
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.01"} 3989787
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.025"} 3989863
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.05"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.1"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.25"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="0.5"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="1"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="2.5"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="5"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="10"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19002",le="+Inf"} 3989864
+proxy_backend_response_seconds_sum{pool="default",backend="http://127.0.0.1:19002"} 11139.518872
+proxy_backend_response_seconds_count{pool="default",backend="http://127.0.0.1:19002"} 3989864
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.0005"} 0
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.001"} 0
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.0025"} 1570018
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.005"} 3994951
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.01"} 4021681
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.025"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.05"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.1"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.25"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="0.5"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="1"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="2.5"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="5"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="10"} 4021738
+proxy_backend_response_seconds_bucket{pool="default",backend="http://127.0.0.1:19003",le="+Inf"} 4021738
+proxy_backend_response_seconds_sum{pool="default",backend="http://127.0.0.1:19003"} 11152.879475
+proxy_backend_response_seconds_count{pool="default",backend="http://127.0.0.1:19003"} 4021738
+# HELP process_resident_memory_bytes Resident memory size in bytes.
+# TYPE process_resident_memory_bytes gauge
+process_resident_memory_bytes 28319744
+# HELP process_open_fds Open file descriptors.
+# TYPE process_open_fds gauge
+process_open_fds 91

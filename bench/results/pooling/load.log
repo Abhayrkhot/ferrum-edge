@@ -1,3 +1,12 @@
-proxy-pooled/r1 sent=15000 ok=15000 success=100.0000% p50=0.97ms p99=3.88ms p99.9=6.09ms
-proxy-no-pool/r1 sent=15000 ok=15000 success=100.0000% p50=1.73ms p99=5.65ms p99.9=7.26ms
-nginx-keepalive/r1 sent=15000 ok=15000 success=100.0000% p50=1.57ms p99=3.90ms p99.9=5.13ms
+proxy-pooled/r1 sent=15000 ok=15000 success=100.0000% p50=0.80ms p99=1.70ms p99.9=2.78ms
+proxy-no-pool/r1 sent=15000 ok=15000 success=100.0000% p50=0.87ms p99=1.99ms p99.9=3.59ms
+nginx-keepalive/r1 sent=15000 ok=15000 success=100.0000% p50=0.76ms p99=1.62ms p99.9=2.90ms
+nginx-no-keepalive/r1 sent=15000 ok=15000 success=100.0000% p50=0.93ms p99=2.06ms p99.9=3.79ms
+proxy-pooled/r2 sent=15000 ok=15000 success=100.0000% p50=0.81ms p99=1.79ms p99.9=3.51ms
+proxy-no-pool/r2 sent=15000 ok=15000 success=100.0000% p50=0.88ms p99=2.04ms p99.9=3.72ms
+nginx-keepalive/r2 sent=15000 ok=15000 success=100.0000% p50=0.79ms p99=1.58ms p99.9=2.97ms
+nginx-no-keepalive/r2 sent=15000 ok=15000 success=100.0000% p50=0.85ms p99=1.98ms p99.9=3.36ms
+proxy-pooled/r3 sent=15000 ok=15000 success=100.0000% p50=0.78ms p99=1.74ms p99.9=3.29ms
+proxy-no-pool/r3 sent=15000 ok=15000 success=100.0000% p50=0.80ms p99=1.85ms p99.9=3.53ms
+nginx-keepalive/r3 sent=15000 ok=15000 success=100.0000% p50=0.73ms p99=1.59ms p99.9=2.94ms
+nginx-no-keepalive/r3 sent=15000 ok=15000 success=100.0000% p50=0.93ms p99=2.02ms p99.9=3.27ms
