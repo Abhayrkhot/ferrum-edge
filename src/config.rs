@@ -1381,8 +1381,15 @@ mod tests {
     }
 
     #[test]
-    fn example_config_is_valid() {
-        let text = include_str!("../proxy.example.toml");
-        Config::from_toml_str(text).unwrap();
+    fn shipped_example_configs_are_valid() {
+        for text in [
+            include_str!("../proxy.example.toml"),
+            include_str!("../examples/multi-pool.toml"),
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            // TLS files in the examples are placeholders; everything else must validate.
+            let resolved = config.resolve().unwrap();
+            assert!(!resolved.routes.is_empty());
+        }
     }
 }
