@@ -73,7 +73,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(config, args.config)) {
+    #[cfg(feature = "profiling")]
+    let profiler = profiling::start();
+    let result = runtime.block_on(run(config, args.config));
+    #[cfg(feature = "profiling")]
+    profiling::finish(profiler);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             error!(error = %failure, "proxy exited with an error");
@@ -118,4 +123,46 @@ fn bind(address: &str) -> std::io::Result<TcpListener> {
     socket.bind(&address.into())?;
     socket.listen(4096)?;
     TcpListener::from_std(socket.into())
+}
+
+/// Signal-based sampling (SIGPROF), so it works where perf_event_open is not permitted.
+#[cfg(feature = "profiling")]
+mod profiling {
+    use std::{fmt::Write as _, fs::File};
+
+    pub struct Profile {
+        prefix: String,
+        guard: pprof::ProfilerGuard<'static>,
+    }
+
+    pub fn start() -> Option<Profile> {
+        let prefix = std::env::var("PROXY_PROFILE").ok()?;
+        let guard = pprof::ProfilerGuardBuilder::default()
+            .frequency(997)
+            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+            .build()
+            .ok()?;
+        Some(Profile { prefix, guard })
+    }
+
+    pub fn finish(profile: Option<Profile>) {
+        let Some(profile) = profile else { return };
+        let Ok(report) = profile.guard.report().build() else {
+            return;
+        };
+        if let Ok(file) = File::create(format!("{}.svg", profile.prefix)) {
+            let _ = report.flamegraph(file);
+        }
+        let mut folded = String::new();
+        for (frames, count) in &report.data {
+            let mut stack: Vec<String> = Vec::new();
+            for frame in frames.frames.iter().rev() {
+                for symbol in frame.iter().rev() {
+                    stack.push(symbol.name());
+                }
+            }
+            let _ = writeln!(folded, "{};{} {count}", frames.thread_name, stack.join(";"));
+        }
+        let _ = std::fs::write(format!("{}.folded", profile.prefix), folded);
+    }
 }

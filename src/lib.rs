@@ -15,6 +15,7 @@
 //! # }
 //! ```
 
+mod accesslog;
 mod admin;
 mod balancer;
 mod body;

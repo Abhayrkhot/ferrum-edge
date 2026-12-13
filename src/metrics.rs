@@ -1,75 +1,133 @@
-//! Lock-free counters and histograms, encoded in the Prometheus text format.
+//! Lock-free, per-CPU sharded counters and histograms, encoded in the Prometheus text format.
 //!
-//! Everything on the request path is a relaxed atomic add. Encoding walks the current snapshot,
-//! so scraping never blocks traffic.
+//! Every request updates several counters that all cores share (route status classes, latency
+//! histograms, backend outcomes). A single atomic per counter would bounce its cache line between
+//! cores on every request, so each counter is split into cache-line-padded shards and a thread
+//! always writes its own shard. Reads (scrapes) sum the shards. Encoding walks the current
+//! snapshot, so scraping never blocks traffic.
 
 use std::{
+    cell::Cell,
     fmt::Write as _,
-    sync::atomic::{AtomicI64, AtomicU64, Ordering},
+    sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
+
+const SHARDS: usize = 16;
+
+/// Keeps each shard on its own pair of cache lines (adjacent-line prefetch pulls in two).
+#[repr(align(128))]
+#[derive(Default)]
+struct Padded<T>(T);
+
+fn shard() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+    INDEX.with(|index| {
+        let mut value = index.get();
+        if value == usize::MAX {
+            value = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+            index.set(value);
+        }
+        value
+    })
+}
+
+/// `N` counters sharded per thread.
+pub(crate) struct Sharded<const N: usize> {
+    shards: [Padded<[AtomicU64; N]>; SHARDS],
+}
+
+impl<const N: usize> Default for Sharded<N> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Padded(std::array::from_fn(|_| AtomicU64::new(0)))),
+        }
+    }
+}
+
+impl<const N: usize> Sharded<N> {
+    #[inline]
+    pub fn add(&self, index: usize, value: u64) {
+        self.shards[shard()].0[index].fetch_add(value, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc(&self, index: usize) {
+        self.add(index, 1);
+    }
+
+    pub fn get(&self, index: usize) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| shard.0[index].load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+pub(crate) type Counter = Sharded<1>;
 
 /// Upper bounds of the latency buckets, in microseconds (0.5 ms to 10 s).
 pub(crate) const LATENCY_BOUNDS_US: [u64; 14] = [
     500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
     2_500_000, 5_000_000, 10_000_000,
 ];
+const BUCKETS: usize = LATENCY_BOUNDS_US.len();
+/// Per shard: one slot per bucket, then the overflow count, then the sum in microseconds.
+const SLOTS: usize = BUCKETS + 2;
 
 #[derive(Default)]
-pub(crate) struct Histogram {
-    buckets: [AtomicU64; LATENCY_BOUNDS_US.len()],
-    count: AtomicU64,
-    sum_us: AtomicU64,
-}
+pub(crate) struct Histogram(Sharded<SLOTS>);
 
 impl Histogram {
     pub fn observe(&self, duration: Duration) {
         let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-        if let Some(index) = LATENCY_BOUNDS_US.iter().position(|&bound| us <= bound) {
-            self.buckets[index].fetch_add(1, Ordering::Relaxed);
-        }
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        let index = LATENCY_BOUNDS_US
+            .iter()
+            .position(|&bound| us <= bound)
+            .unwrap_or(BUCKETS);
+        let shard = &self.0.shards[shard()].0;
+        shard[index].fetch_add(1, Ordering::Relaxed);
+        shard[SLOTS - 1].fetch_add(us, Ordering::Relaxed);
     }
 
     pub fn encode(&self, out: &mut String, name: &str, labels: &str) {
         let sep = if labels.is_empty() { "" } else { "," };
         let mut cumulative = 0;
-        for (bound, bucket) in LATENCY_BOUNDS_US.iter().zip(&self.buckets) {
-            cumulative += bucket.load(Ordering::Relaxed);
+        for (index, bound) in LATENCY_BOUNDS_US.iter().enumerate() {
+            cumulative += self.0.get(index);
             let _ = writeln!(
                 out,
                 "{name}_bucket{{{labels}{sep}le=\"{}\"}} {cumulative}",
                 *bound as f64 / 1e6
             );
         }
-        let count = self.count.load(Ordering::Relaxed);
+        let count = cumulative + self.0.get(BUCKETS);
         let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {count}");
-        let sum = self.sum_us.load(Ordering::Relaxed) as f64 / 1e6;
-        let braces = |labels: &str| {
-            if labels.is_empty() {
-                String::new()
-            } else {
-                format!("{{{labels}}}")
-            }
+        let sum = self.0.get(SLOTS - 1) as f64 / 1e6;
+        let braces = if labels.is_empty() {
+            String::new()
+        } else {
+            format!("{{{labels}}}")
         };
-        let _ = writeln!(out, "{name}_sum{} {sum}", braces(labels));
-        let _ = writeln!(out, "{name}_count{} {count}", braces(labels));
+        let _ = writeln!(out, "{name}_sum{braces} {sum}");
+        let _ = writeln!(out, "{name}_count{braces} {count}");
     }
 }
 
 /// Responses by status class (1xx to 5xx).
 #[derive(Default)]
-pub(crate) struct StatusCounters([AtomicU64; 5]);
+pub(crate) struct StatusCounters(Sharded<5>);
 
 impl StatusCounters {
     pub fn record(&self, status: u16) {
-        let class = usize::from(status / 100).clamp(1, 5) - 1;
-        self.0[class].fetch_add(1, Ordering::Relaxed);
+        self.0.inc(usize::from(status / 100).clamp(1, 5) - 1);
     }
 
     pub fn get(&self, class: usize) -> u64 {
-        self.0[class - 1].load(Ordering::Relaxed)
+        self.0.get(class - 1)
     }
 }
 
@@ -97,6 +155,7 @@ impl RetryReason {
     ];
 }
 
+/// Pool counters only move on failures, so plain atomics are enough.
 #[derive(Default)]
 pub(crate) struct PoolMetrics {
     pub retries: [AtomicU64; 4],
@@ -134,25 +193,26 @@ impl Outcome {
 
 #[derive(Default)]
 pub(crate) struct BackendMetrics {
-    pub outcomes: [AtomicU64; 5],
+    outcomes: Sharded<5>,
     /// Time from sending the request to receiving response headers.
     pub response_time: Histogram,
 }
 
 impl BackendMetrics {
     pub fn record(&self, outcome: Outcome) {
-        self.outcomes[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        self.outcomes.inc(outcome as usize);
+    }
+
+    pub fn outcome(&self, outcome: Outcome) -> u64 {
+        self.outcomes.get(outcome as usize)
     }
 
     pub fn total(&self) -> u64 {
-        self.outcomes
-            .iter()
-            .map(|count| count.load(Ordering::Relaxed))
-            .sum()
+        (0..5).map(|index| self.outcomes.get(index)).sum()
     }
 
     pub fn failures(&self) -> u64 {
-        self.total() - self.outcomes[Outcome::Success as usize].load(Ordering::Relaxed)
+        self.total() - self.outcome(Outcome::Success)
     }
 }
 
@@ -182,9 +242,10 @@ impl Reject {
 
 #[derive(Default)]
 pub(crate) struct GlobalMetrics {
-    pub requests: AtomicU64,
+    pub requests: Counter,
+    /// Admitted requests in flight. Also the global admission counter, so it must be exact.
     pub inflight: AtomicI64,
-    pub rejected: [AtomicU64; 7],
+    pub rejected: Sharded<7>,
     pub connections_total: AtomicU64,
     pub connections_active: AtomicI64,
     pub tls_handshake_failures: AtomicU64,
@@ -197,7 +258,23 @@ pub(crate) struct GlobalMetrics {
 
 impl GlobalMetrics {
     pub fn reject(&self, reason: Reject) {
-        self.rejected[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.rejected.inc(reason as usize);
+    }
+
+    /// Admits a request if fewer than `max` are in flight.
+    #[inline]
+    pub fn try_admit(&self, max: usize) -> bool {
+        if self.inflight.fetch_add(1, Ordering::AcqRel) < max as i64 {
+            true
+        } else {
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+    }
+
+    #[inline]
+    pub fn release(&self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -284,6 +361,36 @@ mod tests {
             (1..=5).map(|class| counters.get(class)).collect::<Vec<_>>(),
             vec![1, 2, 1, 1, 2]
         );
+    }
+
+    #[test]
+    fn sharded_counters_sum_across_threads() {
+        let counter = std::sync::Arc::new(Counter::default());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        counter.inc(0);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(counter.get(0), 80_000);
+    }
+
+    #[test]
+    fn admission_is_exact_at_the_limit() {
+        let metrics = GlobalMetrics::default();
+        assert!(metrics.try_admit(2));
+        assert!(metrics.try_admit(2));
+        assert!(!metrics.try_admit(2));
+        assert_eq!(metrics.inflight.load(Ordering::Relaxed), 2);
+        metrics.release();
+        assert!(metrics.try_admit(2));
     }
 
     #[test]

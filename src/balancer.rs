@@ -144,7 +144,7 @@ mod tests {
                 })
                 .collect(),
             settings: spec.settings.clone(),
-            client: build_client(&spec.settings.transport).unwrap(),
+            client: build_client(&spec.settings.transport, false).unwrap(),
             state: Arc::new(PoolState::default()),
             limiter: None,
         }

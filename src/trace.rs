@@ -5,8 +5,6 @@
 //! so upstream spans nest under the proxy hop. `tracestate` is forwarded untouched. The trace and
 //! span ids are written to the access log, which makes every request findable from a trace.
 
-use std::fmt::Write as _;
-
 use http::{HeaderMap, HeaderValue};
 
 pub(crate) const TRACEPARENT: &str = "traceparent";
@@ -43,23 +41,39 @@ impl TraceContext {
         }
     }
 
+    #[cfg(test)]
     pub fn trace_id_hex(&self) -> String {
         format!("{:032x}", self.trace_id)
     }
 
+    #[cfg(test)]
     pub fn span_id_hex(&self) -> String {
         format!("{:016x}", self.span_id)
     }
 
     /// The `traceparent` to send upstream: same trace, the proxy's span as parent.
     pub fn header_value(&self) -> HeaderValue {
-        let mut value = String::with_capacity(55);
-        let _ = write!(
-            value,
-            "00-{:032x}-{:016x}-{:02x}",
-            self.trace_id, self.span_id, self.flags
-        );
-        HeaderValue::from_str(&value).expect("hex digits and dashes are valid header bytes")
+        let mut value = *b"00-00000000000000000000000000000000-0000000000000000-00";
+        write_hex(&mut value[3..35], self.trace_id);
+        write_hex(&mut value[36..52], u128::from(self.span_id));
+        write_hex(&mut value[53..55], u128::from(self.flags));
+        HeaderValue::from_bytes(&value).expect("hex digits and dashes are valid header bytes")
+    }
+
+    /// The trace id as a request id, for requests that arrive without one.
+    pub fn request_id(&self) -> HeaderValue {
+        let mut value = [0u8; 32];
+        write_hex(&mut value, self.trace_id);
+        HeaderValue::from_bytes(&value).expect("hex digits are valid header bytes")
+    }
+}
+
+/// Writes the low `4 * out.len()` bits of `value` as lowercase hex, most significant first.
+fn write_hex(out: &mut [u8], mut value: u128) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in out.iter_mut().rev() {
+        *byte = DIGITS[(value & 0xf) as usize];
+        value >>= 4;
     }
 }
 
@@ -181,5 +195,18 @@ mod tests {
         assert_eq!(ctx.flags, 1);
         assert_eq!(ctx.trace_id_hex().len(), 32);
         assert_eq!(ctx.span_id_hex().len(), 16);
+        assert_eq!(ctx.request_id().to_str().unwrap(), ctx.trace_id_hex());
+    }
+
+    #[test]
+    fn hex_encoding_matches_the_formatter() {
+        for _ in 0..1_000 {
+            let ctx = TraceContext::from_headers(&HeaderMap::new());
+            let expected = format!(
+                "00-{:032x}-{:016x}-{:02x}",
+                ctx.trace_id, ctx.span_id, ctx.flags
+            );
+            assert_eq!(ctx.header_value().to_str().unwrap(), expected);
+        }
     }
 }

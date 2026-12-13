@@ -42,6 +42,12 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 webpki-roots = "1"
+pprof = { version = "0.15", default-features = false, features = ["flamegraph"], optional = true }
+
+[features]
+# CPU profiling without perf_event access: `cargo build --release --features profiling`, then run
+# with PROXY_PROFILE=<prefix> to write <prefix>.svg and <prefix>.folded on shutdown.
+profiling = ["dep:pprof"]
 
 [dev-dependencies]
 axum = "0.8"

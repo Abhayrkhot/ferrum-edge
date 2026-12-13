@@ -28,22 +28,32 @@ const HOP_BY_HOP: [&str; 9] = [
 ///
 /// `keep_te_trailers` preserves `TE: trailers`, which HTTP/2 allows end to end and gRPC requires.
 pub(crate) fn remove_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
-    let nominated: SmallVec<[HeaderName; 4]> = headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|token| HeaderName::from_bytes(token.trim().as_bytes()).ok())
+    // One pass over the (usually short) header list finds what to drop, instead of a hash lookup
+    // per hop-by-hop name on every request and response.
+    let mut found: SmallVec<[HeaderName; 4]> = headers
+        .keys()
+        .filter(|name| HOP_BY_HOP.contains(&name.as_str()))
+        .cloned()
         .collect();
-    for name in nominated {
-        headers.remove(name);
+    if found.is_empty() {
+        return;
+    }
+    if found.contains(&CONNECTION) {
+        found.extend(
+            headers
+                .get_all(CONNECTION)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .filter_map(|token| HeaderName::from_bytes(token.trim().as_bytes()).ok()),
+        );
     }
     let te_trailers = keep_te_trailers
         && headers
             .get(TE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("trailers"));
-    for name in HOP_BY_HOP {
+    for name in found {
         headers.remove(name);
     }
     if te_trailers {
@@ -64,19 +74,22 @@ pub(crate) fn wants_upgrade(headers: &HeaderMap) -> bool {
 
 /// Sets `X-Forwarded-For`. Client-supplied chains are replaced unless the operator trusts the
 /// hop in front of this proxy.
-pub(crate) fn set_forwarded_for(headers: &mut HeaderMap, peer: &str, trust_existing: bool) {
-    let value = match (
-        trust_existing,
-        headers
+pub(crate) fn set_forwarded_for(headers: &mut HeaderMap, peer: &HeaderValue, trust_existing: bool) {
+    if trust_existing {
+        let chained = headers
             .get(&X_FORWARDED_FOR)
-            .and_then(|value| value.to_str().ok()),
-    ) {
-        (true, Some(existing)) if !existing.trim().is_empty() => format!("{existing}, {peer}"),
-        _ => peer.to_owned(),
-    };
-    if let Ok(value) = HeaderValue::from_str(&value) {
-        headers.insert(X_FORWARDED_FOR.clone(), value);
+            .and_then(|value| value.to_str().ok())
+            .filter(|existing| !existing.trim().is_empty())
+            .and_then(|existing| {
+                let peer = peer.to_str().ok()?;
+                HeaderValue::from_str(&format!("{existing}, {peer}")).ok()
+            });
+        if let Some(chained) = chained {
+            headers.insert(X_FORWARDED_FOR.clone(), chained);
+            return;
+        }
     }
+    headers.insert(X_FORWARDED_FOR.clone(), peer.clone());
 }
 
 /// Sets `X-Forwarded-Proto` and `X-Forwarded-Host`, keeping trusted values from a front proxy.
@@ -149,6 +162,17 @@ mod tests {
     }
 
     #[test]
+    fn nominated_headers_are_removed_even_with_only_a_connection_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("x-a"));
+        headers.insert("x-a", HeaderValue::from_static("1"));
+        headers.insert("x-b", HeaderValue::from_static("2"));
+        remove_hop_by_hop(&mut headers, false);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("x-b"));
+    }
+
+    #[test]
     fn te_trailers_survives_only_when_requested() {
         let mut headers = HeaderMap::new();
         headers.insert(TE, HeaderValue::from_static("trailers"));
@@ -174,9 +198,9 @@ mod tests {
     fn forwarded_for_replaces_untrusted_and_appends_trusted_values() {
         let mut headers = HeaderMap::new();
         headers.insert(&X_FORWARDED_FOR, HeaderValue::from_static("spoofed"));
-        set_forwarded_for(&mut headers, "192.0.2.1", false);
+        set_forwarded_for(&mut headers, &HeaderValue::from_static("192.0.2.1"), false);
         assert_eq!(headers[&X_FORWARDED_FOR], "192.0.2.1");
-        set_forwarded_for(&mut headers, "192.0.2.2", true);
+        set_forwarded_for(&mut headers, &HeaderValue::from_static("192.0.2.2"), true);
         assert_eq!(headers[&X_FORWARDED_FOR], "192.0.2.1, 192.0.2.2");
     }
 
