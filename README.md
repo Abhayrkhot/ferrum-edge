@@ -1,4 +1,4 @@
-# Ferrum Edge
+# Ferrum Edge: a high-performance HTTP reverse proxy in Rust
 
 An asynchronous HTTP reverse proxy in Rust (Tokio, hyper 1, rustls). It routes requests to named
 backend pools, balances across healthy backends, opens circuits on failing ones, retries what is
@@ -7,26 +7,133 @@ configuration atomically without dropping requests.
 
 [![ci](https://github.com/Abhayrkhot/http-reverse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/Abhayrkhot/http-reverse-proxy/actions/workflows/ci.yml)
 
-## Results
+## Project summary (STAR)
 
-Measured on one machine (i7-12700H, proxy pinned to 4 CPUs) against nginx 1.30.7 configured for
-production, medians of 3 to 5 rounds. Method, caveats and every table:
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md); raw output: [bench/results/](bench/results).
+### Situation
 
-| scenario | ferrum | comparison |
-|---|---|---|
-| one backend of three returns 500s for 15 s (health check still passing), 5,000 req/s | **99.996%** success (circuit breaker) | nginx defaults 88.880%; no breaker 88.881% |
-| one backend crashes or hangs for 15 s | **0** failed requests of 225,000 | about 25,000 failed without health checks, breaker and retries |
-| one backend four times slower, 3,600 req/s | **p99 16.9 ms** (least connections) | 404 ms round robin (nginx round robin 407 ms) |
-| offered load 1.5x upstream capacity | **p99 25 ms**, excess shed with 503 + `Retry-After` | p99 20.1 s without admission control (nginx alike) |
-| 157 config reloads in 40 s at 10,000 req/s | **0** failed of 400,000, p99 unchanged | |
-| 20 min at 10,000 req/s (12M requests) | 100% success, memory flat at 27 MiB | |
-| throughput, 1 KiB / 16 KiB / 256 KiB responses | 140k / 112k / 23.4k req/s | nginx 192k / 133k / 11.1k (73% / 85% / 211%) |
-| latency at 40,000 req/s, 1 KiB | p50 1.11 ms, p99 2.62 ms | nginx 1.00 / 2.26 ms; direct 0.93 / 2.02 ms |
-| resident memory under load, 1 KiB | 30 MiB | nginx 117 MiB |
+The project started as an asynchronous Rust reverse proxy in a single 1,100-line file: round
+robin, weighted and least-connections balancing, active health checks, a passive circuit breaker,
+load shedding and Prometheus counters, with 23 tests. Its README suggested resume claims such as
+"28% lower latency" and "19% higher success rate" that had never been measured, and most of its
+roadmap (routing, hot reload, retries, rate limiting, TLS, HTTP/2, WebSockets, performance
+evidence) was unchecked. A code review also found real bugs:
 
-Throughput is within 3-10% of a bare hyper forwarder with no features, so most of the gap to nginx
-is the HTTP stack; profiling and what it changed are in [docs/DESIGN.md](docs/DESIGN.md).
+* a slow request that succeeded after the circuit opened would close it again, sending full
+  traffic back to a failing backend;
+* least connections sent all low traffic to the first backend, because every idle backend ties;
+* headers named in the `Connection` header were forwarded upstream;
+* health probes ran one backend at a time, so one hung backend delayed every other check;
+* two of the four stress tests failed on Linux hosts with the common 1,024 open-file limit.
+
+### Task
+
+Turn it into a complete, production-grade proxy: fix the correctness bugs, finish every roadmap
+area, and replace unmeasured claims with numbers from reproducible benchmarks against nginx, so
+that every result in this README traces back to saved raw output.
+
+### Action
+
+**Rewrote the core** into 20 focused modules ([docs/DESIGN.md](docs/DESIGN.md)):
+
+* An immutable routing snapshot swapped atomically (`ArcSwap`) on SIGHUP or an admin call.
+  Backend health, circuit state, in-flight counts, counters and warm connection pools carry over
+  by normalized URL; new backends are probed before they get traffic; invalid configs are
+  rejected while the old one keeps serving.
+* A closed/open/half-open circuit breaker whose state shares one atomic word with a generation
+  counter, so outcomes from an older state are ignored, with exponential cooldown and counted
+  half-open probes.
+* Budgeted retries that only repeat what is safe (connect failures for any method; resets,
+  timeouts and 502/503/504 for idempotent methods), always on a different backend, capped at 20%
+  extra load, and only spent when a retry target exists.
+* Layered admission control: global shedding with `Retry-After`, per-pool limits with bounded
+  FIFO queues, GCRA rate limits by IP, API key or route, connection limits and slow-header
+  timeouts.
+* Named pools and routes (host, path prefix, headers, rewrites), TLS and mutual TLS in both
+  directions, HTTP/2 both directions, WebSocket upgrades, W3C trace propagation, histograms,
+  draining-aware readiness and two-phase graceful shutdown.
+
+**Profiled and optimized the hot path.** `perf` is not permitted on the benchmark machine, so I
+added a `profiling` build that samples with SIGPROF and writes a flamegraph. The first profile
+showed 22% of CPU in atomic reference-count and counter updates that every core shared. I cut
+per-request `Arc` clones from about ten to one, sharded metrics per thread on padded cache lines,
+interned backend authorities as `'static` strings, replaced a semaphore with one atomic
+counter, and moved the access log (16 us of CPU per line through `tracing`'s JSON layer) to a
+dedicated writer thread. An ablation showed the two per-request timers cost about 10% of
+throughput; they stay, because they are what bounds slow clients and slow upstreams.
+
+**Tested at every level.** 140 tests: unit and property tests (proptest) for the breaker,
+balancer, rate limiter, retry budget and config validation, and integration tests over real
+TCP and TLS sockets for every feature above, including client disconnects, slow uploads, reload
+under load and certificate rotation. A release-mode stress suite crashes a backend under load
+and reloads continuously during traffic. CI runs it all on Linux and macOS with a minimum Rust
+version check, `cargo audit` and a container build. An independent review of the finished code
+found nine more issues (the worst: slow uploads hit the upstream timeout and counted against a
+healthy backend's circuit); all are fixed with regression tests.
+
+**Built a benchmark harness** ([bench/](bench)): an upstream server with configurable service
+time, worker slots and error injection; an open-loop load generator that records a per-second
+timeline and measures latency from each request's scheduled time; and a bare hyper forwarder as
+the "HTTP stack only" baseline. The proxy, upstreams and load generator run on separate pinned
+CPUs; nginx gets the same CPUs, forwarding headers and a production configuration; contenders
+alternate within every round; and since the machine is shared, each measurement waits until it
+is quiet and records how busy it was. Every raw output is in [bench/results/](bench/results).
+
+### Result
+
+Machine: i7-12700H laptop, proxy pinned to 4 CPUs, loopback, nginx 1.30.7. Medians of 3 to 5
+rounds. Full tables, method and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+**Resilience: one of three backends fails for 15 s under 5,000 req/s** (share of requests that
+succeeded)
+
+| fault | no health checks, breaker or retries | + active health checks | + circuit breaker | ferrum defaults + timeout retries | nginx (defaults) |
+|---|---:|---:|---:|---:|---:|
+| crash | 88.882% | 98.611% | 99.998% | **100%** (0 of 225,000 failed) | 100% |
+| hang | 89.065% | 98.414% | 99.772% | **100%** (0 of 225,000 failed) | 100% |
+| 500s while its health check passes | 88.881% | 88.880% | 99.995% | **99.996%** | 88.880% |
+
+When a backend returns errors but still passes its health check, the circuit breaker kept
+99.996% of requests succeeding where nginx with default settings failed a third of them for the
+whole fault (88.880% overall, 66.695% during the fault).
+
+**Load balancing: one backend four times slower than the other two, 3,600 req/s**
+
+| policy | p50 | p99 | share sent to the slow backend |
+|---|---:|---:|---:|
+| round robin | 5.49 ms | 403.97 ms | 33.3% |
+| weighted round robin | 4.96 ms | 18.32 ms | 9.1% |
+| power of two choices | 4.88 ms | 17.09 ms | 4.2% |
+| **least connections** | **4.90 ms** | **16.86 ms** | **4.0%** |
+| nginx round robin | 5.44 ms | 407.04 ms | 33.3% |
+
+Least connections cut p99 latency by 96% compared with round robin.
+
+**Overload, stability and reload**
+
+| scenario | result |
+|---|---|
+| offered load 1.5x what the upstream can serve | with a pool limit, admitted requests keep **p99 25.0 ms** and the excess 41.5% gets an immediate 503 + `Retry-After`; without it every request waits (p99 **20.1 s** for ferrum unlimited and for nginx); goodput is the same, about 5,600-5,700 req/s |
+| 157 configuration reloads in 40 s at 10,000 req/s | **0 failed** out of 400,000; p99 4.44 ms vs 4.52 ms with no reloads |
+| 20 minutes at 10,000 req/s with access logs on | **12,000,000 requests, 100% success**, p99 6.55 ms; memory held at 27.0 MiB (+0.05 MiB over the last 5 minutes); 0 log lines dropped |
+| connection pooling at 1,000 req/s | 5 upstream connections instead of 15,010 |
+
+**Throughput, latency and memory (same 4 CPUs)**
+
+| | ferrum | bare hyper forwarder | nginx |
+|---|---:|---:|---:|
+| req/s, 1 KiB responses | 140,188 | 153,524 | 192,008 |
+| req/s, 16 KiB responses | 112,434 | 125,220 | 132,833 |
+| req/s, 256 KiB responses | **23,361** | 23,951 | 11,072 |
+| p50 / p99 at 40,000 req/s, 1 KiB | 1.11 / 2.62 ms | 1.08 / 2.63 ms | 1.00 / 2.26 ms |
+| resident memory, 1 KiB | **29.8 MiB** | 19.4 MiB | 116.9 MiB |
+
+ferrum reaches 73% of nginx's throughput at 1 KiB, 85% at 16 KiB and 2.1x at 256 KiB, with about
+a quarter of its memory. It stays within 3-10% of a bare hyper forwarder that has none of its
+features, so the remaining gap to nginx is mostly the HTTP library, not the proxy logic; the next
+lever is a custom upstream connection pool (see [ROADMAP.md](ROADMAP.md)).
+
+**Not measured:** TLS termination cost, HTTP/2 throughput, scaling past 4 CPUs and real-network
+latency. nginx's `least_conn` ran without a shared `zone`, so it is not compared above.
 
 ## Features
 
