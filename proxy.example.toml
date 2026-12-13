@@ -1,15 +1,28 @@
-listen = "0.0.0.0:8080"
-admin_listen = "127.0.0.1:9090"
-load_balancing = "round_robin" # or "least_connections"
-request_timeout_ms = 5000
-health_check_interval_ms = 2000
-health_check_path = "/health"
-passive_failure_threshold = 3
-circuit_breaker_cooldown_ms = 30000
-max_concurrent_requests = 10000
+# Ferrum Edge example configuration. Every key is optional unless marked required.
+listen = "0.0.0.0:8080"          # required
+admin_listen = "127.0.0.1:9090"   # keep the admin plane on loopback or a management network
+max_concurrent_requests = 10000   # excess requests get 503 + Retry-After instead of queueing
 # At an internet-facing trust boundary, replace client-supplied forwarding chains.
 trust_forwarded_headers = false
+access_log = true
+shutdown_delay_ms = 0             # e.g. 5000 behind a Kubernetes Service
+shutdown_grace_period_ms = 30000
 
+# Defaults inherited by every pool (each can be overridden inside [[pools]]).
+load_balancing = "round_robin"    # weighted_round_robin | least_connections | power_of_two_choices
+request_timeout_ms = 5000         # time allowed for upstream response headers
+connect_timeout_ms = 1000
+health_check_path = "/health"
+health_check_interval_ms = 2000
+passive_failure_threshold = 3     # consecutive failures that open a backend's circuit; 0 disables
+circuit_breaker_cooldown_ms = 10000
+
+[retry]
+attempts = 2                      # total attempts, on a different backend each time
+on = ["connect_failure", "reset"] # also: "timeout", "gateway_error" (idempotent methods only)
+budget_ratio = 0.2                # retries may add at most 20% load
+
+# The compatibility form: a single pool named "default".
 [[backends]]
 url = "http://127.0.0.1:9001"
 weight = 2

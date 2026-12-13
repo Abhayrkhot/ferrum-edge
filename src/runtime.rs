@@ -1,0 +1,757 @@
+//! Runtime state: the immutable routing snapshot and the long-lived objects it points at.
+//!
+//! Configuration and runtime state are separate types. A [`Snapshot`] is rebuilt on every reload
+//! and swapped atomically; requests already running keep the snapshot they started with. The
+//! state that must survive a reload (backend health, breaker state, in-flight counts, counters,
+//! warm connection pools, rate-limit buckets) lives in reference-counted objects that a new
+//! snapshot adopts when the same pool, backend URL or route name appears in it again.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use arc_swap::ArcSwap;
+use http::{
+    HeaderValue,
+    uri::{Authority, Scheme},
+};
+use tokio::sync::{Semaphore, watch};
+use tracing::{info, warn};
+
+use crate::{
+    breaker::Breaker,
+    client::{UpstreamClient, build_client},
+    config::{
+        Config, GlobalSettings, HostMatcher, PoolLimits, PoolSettings, Resolved, ResolvedBackend,
+        ResolvedRoute,
+    },
+    error::{ProxyError, ProxyResult},
+    health::{self, HealthState},
+    limits::PoolLimiter,
+    metrics::{BackendMetrics, GlobalMetrics, PoolMetrics, RouteMetrics},
+    ratelimit::RateLimiter,
+    retry::RetryBudget,
+    tls,
+};
+
+/// Resolves once the watched flag is true, or its sender is gone.
+///
+/// Used instead of `watch::Receiver::wait_for`, whose future holds a lock guard and is not
+/// `Send`.
+pub(crate) async fn stopped(receiver: &mut watch::Receiver<bool>) {
+    loop {
+        if *receiver.borrow_and_update() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Monotonic milliseconds since the proxy started; cheap to compare and store in atomics.
+#[derive(Clone, Copy)]
+pub(crate) struct Clock {
+    origin: Instant,
+}
+
+impl Clock {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+    pub fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+    pub fn now_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+pub(crate) struct Backend {
+    pub url: Arc<str>,
+    pub scheme: Scheme,
+    pub authority: Authority,
+    pub host_header: HeaderValue,
+    pub health: HealthState,
+    pub breaker: Breaker,
+    pub active: AtomicUsize,
+    pub metrics: BackendMetrics,
+}
+
+impl Backend {
+    pub fn new(resolved: &ResolvedBackend) -> Self {
+        Self {
+            url: resolved.url.as_str().into(),
+            scheme: resolved.scheme.clone(),
+            authority: resolved.authority.clone(),
+            host_header: HeaderValue::from_str(resolved.authority.as_str())
+                .expect("a parsed authority is a valid header value"),
+            health: HealthState::default(),
+            breaker: Breaker::default(),
+            active: AtomicUsize::new(0),
+            metrics: BackendMetrics::default(),
+        }
+    }
+
+    pub fn is_available(&self, now_ms: u64, pool: &PoolSettings) -> bool {
+        self.health.is_up() && self.breaker.is_selectable(now_ms, &pool.breaker)
+    }
+}
+
+pub(crate) struct Member {
+    pub backend: Arc<Backend>,
+    pub weight: u32,
+}
+
+/// Pool state that survives reloads by pool name.
+#[derive(Default)]
+pub(crate) struct PoolState {
+    pub next: AtomicUsize,
+    pub retry_budget: RetryBudget,
+    pub metrics: PoolMetrics,
+}
+
+pub(crate) struct Pool {
+    pub name: Arc<str>,
+    pub members: Vec<Member>,
+    pub settings: PoolSettings,
+    pub client: UpstreamClient,
+    pub state: Arc<PoolState>,
+    pub limiter: Option<Arc<PoolLimiter>>,
+}
+
+pub(crate) struct Route {
+    pub name: Arc<str>,
+    pub host: Option<HostMatcher>,
+    pub path_prefix: Option<Box<str>>,
+    pub headers: Vec<(http::HeaderName, HeaderValue)>,
+    pub rewrite: Option<Box<str>>,
+    pub timeout: Option<Duration>,
+    pub preserve_host: bool,
+    pub rate_limit: Option<Arc<RateLimiter>>,
+    pub pool: Arc<Pool>,
+    pub metrics: Arc<RouteMetrics>,
+    spec: ResolvedRoute,
+}
+
+impl Route {
+    pub fn matches(&self, host: Option<&str>, path: &str, headers: &http::HeaderMap) -> bool {
+        if let Some(matcher) = &self.host {
+            match host {
+                Some(host) if matcher.matches(host) => {}
+                _ => return false,
+            }
+        }
+        if let Some(prefix) = &self.path_prefix {
+            if !prefix_matches(prefix, path) {
+                return false;
+            }
+        }
+        self.headers
+            .iter()
+            .all(|(name, value)| headers.get(name) == Some(value))
+    }
+
+    /// Applies `strip_prefix` or `prefix_rewrite` to a path-and-query.
+    pub fn rewrite<'a>(&self, path_and_query: &'a str) -> std::borrow::Cow<'a, str> {
+        let (Some(prefix), Some(replacement)) = (&self.path_prefix, &self.rewrite) else {
+            return path_and_query.into();
+        };
+        rewrite_prefix(prefix, replacement, path_and_query).into()
+    }
+}
+
+/// Segment-aware prefix match: `/api` matches `/api`, `/api/` and `/api/x`, but not `/apix`.
+pub(crate) fn prefix_matches(prefix: &str, path: &str) -> bool {
+    prefix == "/"
+        || (path.starts_with(prefix)
+            && matches!(path.as_bytes().get(prefix.len()), None | Some(b'/')))
+}
+
+pub(crate) fn rewrite_prefix(prefix: &str, replacement: &str, path_and_query: &str) -> String {
+    let (path, query) = match path_and_query.find('?') {
+        Some(index) => path_and_query.split_at(index),
+        None => (path_and_query, ""),
+    };
+    let rest = if prefix == "/" {
+        path
+    } else {
+        &path[prefix.len().min(path.len())..]
+    };
+    let mut out = String::with_capacity(replacement.len() + rest.len() + query.len() + 1);
+    out.push_str(replacement);
+    // Keep the result rooted: "/api" stripped to "" becomes "/", but "/v2" + "" stays "/v2".
+    if (rest.is_empty() || !rest.starts_with('/')) && (out.is_empty() || !rest.is_empty()) {
+        out.push('/');
+    }
+    out.push_str(rest);
+    out.push_str(query);
+    out
+}
+
+pub(crate) struct Snapshot {
+    pub generation: u64,
+    pub routes: Vec<Arc<Route>>,
+    pub pools: Vec<Arc<Pool>>,
+    pub global: GlobalSettings,
+    pub concurrency: Arc<Semaphore>,
+}
+
+impl Snapshot {
+    pub fn route_for(
+        &self,
+        host: Option<&str>,
+        path: &str,
+        headers: &http::HeaderMap,
+    ) -> Option<&Arc<Route>> {
+        self.routes
+            .iter()
+            .find(|route| route.matches(host, path, headers))
+    }
+
+    fn pool(&self, name: &str) -> Option<&Arc<Pool>> {
+        self.pools.iter().find(|pool| &*pool.name == name)
+    }
+
+    /// Ready when at least one backend anywhere can take traffic.
+    pub fn any_available(&self, now_ms: u64) -> bool {
+        self.pools.iter().any(|pool| {
+            pool.members
+                .iter()
+                .any(|member| member.backend.is_available(now_ms, &pool.settings))
+        })
+    }
+}
+
+/// Name-keyed state adopted by later snapshots.
+#[derive(Default)]
+struct Registry {
+    pool_states: HashMap<String, Arc<PoolState>>,
+    route_metrics: HashMap<String, Arc<RouteMetrics>>,
+}
+
+/// Settings fixed for the life of the process; a reload that changes them is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FixedSettings {
+    pub listen: String,
+    pub admin_listen: String,
+    pub tls: bool,
+    pub http2: bool,
+    pub http2_max_concurrent_streams: u32,
+    pub max_connections: usize,
+    pub header_read_timeout: Duration,
+    pub shutdown_grace_period: Duration,
+    pub shutdown_delay: Duration,
+}
+
+impl FixedSettings {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            listen: config.listen.clone(),
+            admin_listen: config.admin_listen.clone(),
+            tls: config.tls.is_some(),
+            http2: config.http2,
+            http2_max_concurrent_streams: config.http2_max_concurrent_streams,
+            max_connections: config.max_connections,
+            header_read_timeout: Duration::from_millis(config.header_read_timeout_ms),
+            shutdown_grace_period: Duration::from_millis(config.shutdown_grace_period_ms),
+            shutdown_delay: Duration::from_millis(config.shutdown_delay_ms),
+        }
+    }
+
+    fn first_difference(&self, other: &Self) -> Option<&'static str> {
+        if self.listen != other.listen {
+            Some("listen")
+        } else if self.admin_listen != other.admin_listen {
+            Some("admin_listen")
+        } else if self.tls != other.tls {
+            Some("tls")
+        } else if self.http2 != other.http2 {
+            Some("http2")
+        } else if self.http2_max_concurrent_streams != other.http2_max_concurrent_streams {
+            Some("http2_max_concurrent_streams")
+        } else if self.max_connections != other.max_connections {
+            Some("max_connections")
+        } else if self.header_read_timeout != other.header_read_timeout {
+            Some("header_read_timeout_ms")
+        } else if self.shutdown_grace_period != other.shutdown_grace_period {
+            Some("shutdown_grace_period_ms")
+        } else if self.shutdown_delay != other.shutdown_delay {
+            Some("shutdown_delay_ms")
+        } else {
+            None
+        }
+    }
+}
+
+/// Counts live tasks (connections, tunnels) so shutdown can wait for them to drain.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    live: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+pub(crate) struct TrackerToken(Arc<Tracker>);
+
+impl Tracker {
+    pub fn token(self: &Arc<Self>) -> TrackerToken {
+        self.live.fetch_add(1, Ordering::AcqRel);
+        TrackerToken(self.clone())
+    }
+
+    pub fn live(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if self.live() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for TrackerToken {
+    fn drop(&mut self) {
+        if self.0.live.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Everything the data plane, admin plane and reload path share.
+pub(crate) struct Shared {
+    pub snapshot: ArcSwap<Snapshot>,
+    pub metrics: GlobalMetrics,
+    pub clock: Clock,
+    pub draining: AtomicBool,
+    pub fixed: FixedSettings,
+    pub tls: Option<ArcSwap<rustls::ServerConfig>>,
+    pub config_path: Mutex<Option<PathBuf>>,
+    pub connections: Arc<Tracker>,
+    pub tunnels: Arc<Tracker>,
+    registry: Mutex<Registry>,
+    reload_lock: tokio::sync::Mutex<()>,
+    health_stop: Mutex<Option<watch::Sender<bool>>>,
+    shutdown: watch::Sender<bool>,
+    hard_stop: watch::Sender<bool>,
+    generation: AtomicU64,
+}
+
+impl Shared {
+    pub async fn new(config: &Config) -> ProxyResult<Arc<Self>> {
+        let resolved = config.resolve()?;
+        let fixed = FixedSettings::from_config(config);
+        let tls = config
+            .tls
+            .as_ref()
+            .map(|server| tls::server_config(server, config.http2))
+            .transpose()?
+            .map(ArcSwap::new);
+        let mut registry = Registry::default();
+        let (snapshot, fresh) = build_snapshot(&resolved, None, &mut registry, 1)?;
+        health::probe_fresh(&fresh).await;
+        let shared = Arc::new(Self {
+            snapshot: ArcSwap::from_pointee(snapshot),
+            metrics: GlobalMetrics::default(),
+            clock: Clock::new(),
+            draining: AtomicBool::new(false),
+            fixed,
+            tls,
+            config_path: Mutex::new(None),
+            connections: Arc::default(),
+            tunnels: Arc::default(),
+            registry: Mutex::new(registry),
+            reload_lock: tokio::sync::Mutex::new(()),
+            health_stop: Mutex::new(None),
+            shutdown: watch::channel(false).0,
+            hard_stop: watch::channel(false).0,
+            generation: AtomicU64::new(1),
+        });
+        shared.restart_health_checks();
+        Ok(shared)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    pub fn hard_stop_receiver(&self) -> watch::Receiver<bool> {
+        self.hard_stop.subscribe()
+    }
+
+    /// Closes whatever is still open once the shutdown grace period has expired.
+    pub fn trigger_hard_stop(&self) {
+        self.hard_stop.send_replace(true);
+    }
+
+    /// Tells every connection to finish its in-flight requests and close.
+    pub fn signal_shutdown(&self) {
+        self.shutdown.send_replace(true);
+        if let Some(stop) = self
+            .health_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            stop.send_replace(true);
+        }
+    }
+
+    /// Validates `config`, builds a new snapshot that adopts surviving state, probes newly added
+    /// backends, and publishes it atomically. On any error the running snapshot is untouched.
+    pub async fn reload(&self, config: &Config) -> ProxyResult<u64> {
+        let result = self.try_reload(config).await;
+        match &result {
+            Ok(generation) => {
+                self.metrics.reloads_ok.fetch_add(1, Ordering::Relaxed);
+                info!(generation, "configuration reloaded");
+            }
+            Err(error) => {
+                self.metrics.reloads_failed.fetch_add(1, Ordering::Relaxed);
+                warn!(%error, "configuration reload rejected; keeping the running configuration");
+            }
+        }
+        result
+    }
+
+    async fn try_reload(&self, config: &Config) -> ProxyResult<u64> {
+        let _serialized = self.reload_lock.lock().await;
+        let resolved = config.resolve()?;
+        if let Some(field) = self
+            .fixed
+            .first_difference(&FixedSettings::from_config(config))
+        {
+            return Err(ProxyError::NotReloadable { field });
+        }
+        let tls = config
+            .tls
+            .as_ref()
+            .map(|server| tls::server_config(server, config.http2))
+            .transpose()?;
+        let previous = self.snapshot.load_full();
+        let generation = previous.generation + 1;
+        let (snapshot, fresh) = {
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            build_snapshot(&resolved, Some(&previous), &mut registry, generation)?
+        };
+        health::probe_fresh(&fresh).await;
+        if let (Some(current), Some(next)) = (&self.tls, tls) {
+            current.store(next);
+        }
+        self.snapshot.store(Arc::new(snapshot));
+        self.generation.store(generation, Ordering::Release);
+        self.restart_health_checks();
+        Ok(generation)
+    }
+
+    pub async fn reload_from_file(&self) -> ProxyResult<u64> {
+        let path = self
+            .config_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(path) = path else {
+            return Err(ProxyError::ConfigRead {
+                path: "<none>".into(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the proxy was started without a configuration file",
+                ),
+            });
+        };
+        let config = match Config::from_file(&path.to_string_lossy()) {
+            Ok(config) => config,
+            Err(error) => {
+                self.metrics.reloads_failed.fetch_add(1, Ordering::Relaxed);
+                warn!(%error, "configuration reload rejected; keeping the running configuration");
+                return Err(error);
+            }
+        };
+        self.reload(&config).await
+    }
+
+    fn restart_health_checks(&self) {
+        let (stop, receiver) = watch::channel(false);
+        let previous = self
+            .health_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(stop);
+        if let Some(previous) = previous {
+            previous.send_replace(true);
+        }
+        if *self.shutdown.borrow() {
+            return;
+        }
+        for pool in &self.snapshot.load().pools {
+            health::spawn_checker(pool.clone(), receiver.clone());
+        }
+    }
+}
+
+type Fresh = Vec<(Arc<Pool>, Arc<Backend>)>;
+
+fn build_snapshot(
+    resolved: &Resolved,
+    previous: Option<&Snapshot>,
+    registry: &mut Registry,
+    generation: u64,
+) -> ProxyResult<(Snapshot, Fresh)> {
+    let mut pools = Vec::with_capacity(resolved.pools.len());
+    let mut fresh = Vec::new();
+    for spec in &resolved.pools {
+        let old = previous.and_then(|snapshot| snapshot.pool(&spec.name));
+        let client = match old {
+            Some(old) if old.settings.transport == spec.settings.transport => old.client.clone(),
+            _ => build_client(&spec.settings.transport)?,
+        };
+        let state = registry
+            .pool_states
+            .entry(spec.name.clone())
+            .or_default()
+            .clone();
+        let limiter = adopt_limiter(spec.limits.as_ref(), old);
+        let mut members = Vec::with_capacity(spec.backends.len());
+        let mut added = Vec::new();
+        for backend in &spec.backends {
+            let existing = old.and_then(|pool| {
+                pool.members
+                    .iter()
+                    .find(|member| *member.backend.url == *backend.url)
+            });
+            let backend_state = match existing {
+                Some(member) => member.backend.clone(),
+                None => {
+                    let created = Arc::new(Backend::new(backend));
+                    added.push(created.clone());
+                    created
+                }
+            };
+            members.push(Member {
+                backend: backend_state,
+                weight: backend.weight,
+            });
+        }
+        let pool = Arc::new(Pool {
+            name: spec.name.as_str().into(),
+            members,
+            settings: spec.settings.clone(),
+            client,
+            state,
+            limiter,
+        });
+        fresh.extend(added.into_iter().map(|backend| (pool.clone(), backend)));
+        pools.push(pool);
+    }
+
+    let mut routes = Vec::with_capacity(resolved.routes.len());
+    for spec in &resolved.routes {
+        let pool = pools
+            .iter()
+            .find(|pool| *pool.name == *spec.pool)
+            .expect("routes were validated against pools")
+            .clone();
+        let old = previous.and_then(|snapshot| {
+            snapshot
+                .routes
+                .iter()
+                .find(|route| *route.name == *spec.name)
+        });
+        let rate_limit = match (&spec.rate_limit, old) {
+            (Some(limit), Some(old)) if old.spec.rate_limit.as_ref() == Some(limit) => {
+                old.rate_limit.clone()
+            }
+            (Some(limit), _) => Some(Arc::new(RateLimiter::new(limit.clone()))),
+            (None, _) => None,
+        };
+        let metrics = registry
+            .route_metrics
+            .entry(spec.name.clone())
+            .or_default()
+            .clone();
+        routes.push(Arc::new(Route {
+            name: spec.name.as_str().into(),
+            host: spec.host.clone(),
+            path_prefix: spec.path_prefix.as_deref().map(Into::into),
+            headers: spec.headers.clone(),
+            rewrite: spec.rewrite.as_deref().map(Into::into),
+            timeout: spec.timeout,
+            preserve_host: spec.preserve_host,
+            rate_limit,
+            pool,
+            metrics,
+            spec: spec.clone(),
+        }));
+    }
+
+    registry
+        .pool_states
+        .retain(|name, _| resolved.pools.iter().any(|pool| pool.name == *name));
+    registry
+        .route_metrics
+        .retain(|name, _| resolved.routes.iter().any(|route| route.name == *name));
+
+    let concurrency = match previous {
+        Some(old)
+            if old.global.max_concurrent_requests == resolved.global.max_concurrent_requests =>
+        {
+            old.concurrency.clone()
+        }
+        _ => Arc::new(Semaphore::new(resolved.global.max_concurrent_requests)),
+    };
+    Ok((
+        Snapshot {
+            generation,
+            routes,
+            pools,
+            global: resolved.global.clone(),
+            concurrency,
+        },
+        fresh,
+    ))
+}
+
+fn adopt_limiter(limits: Option<&PoolLimits>, old: Option<&Arc<Pool>>) -> Option<Arc<PoolLimiter>> {
+    let limits = limits?;
+    match old.and_then(|pool| pool.limiter.as_ref()) {
+        Some(existing) if existing.limits() == limits => Some(existing.clone()),
+        _ => Some(Arc::new(PoolLimiter::new(limits.clone()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_match_whole_segments() {
+        assert!(prefix_matches("/", "/anything"));
+        assert!(prefix_matches("/api", "/api"));
+        assert!(prefix_matches("/api", "/api/"));
+        assert!(prefix_matches("/api", "/api/users"));
+        assert!(!prefix_matches("/api", "/apix"));
+        assert!(!prefix_matches("/api", "/ap"));
+    }
+
+    #[test]
+    fn rewrites_strip_and_replace_prefixes() {
+        let cases = [
+            ("/api", "", "/api/users?x=1", "/users?x=1"),
+            ("/api", "", "/api", "/"),
+            ("/api", "", "/api/", "/"),
+            ("/api", "", "/api?x=1", "/?x=1"),
+            ("/api", "/v2", "/api/users", "/v2/users"),
+            ("/api", "/v2", "/api", "/v2"),
+            ("/api", "/v2", "/api?q", "/v2?q"),
+            ("/", "/v2", "/users", "/v2/users"),
+            ("/", "", "/users", "/users"),
+        ];
+        for (prefix, replacement, input, expected) in cases {
+            assert_eq!(
+                rewrite_prefix(prefix, replacement, input),
+                expected,
+                "{prefix} -> {replacement:?} on {input}"
+            );
+        }
+    }
+
+    fn config(text: &str) -> Resolved {
+        Config::from_toml_str(text).unwrap().resolve().unwrap()
+    }
+
+    #[tokio::test]
+    async fn reload_adopts_backend_state_by_normalized_url() {
+        let first = config(
+            "listen = 'x'\n[[pools]]\nname = 'p'\nbackends = [{ url = 'http://a:1' }, { url = 'http://b:1' }]\n",
+        );
+        let mut registry = Registry::default();
+        let (one, fresh) = build_snapshot(&first, None, &mut registry, 1).unwrap();
+        assert_eq!(fresh.len(), 2);
+        let a = one.pools[0].members[0].backend.clone();
+        a.active.store(7, Ordering::Relaxed);
+        one.pools[0].state.next.store(42, Ordering::Relaxed);
+
+        let second = config(
+            "listen = 'x'\n[[pools]]\nname = 'p'\nload_balancing = 'least_connections'\nbackends = [{ url = 'HTTP://A:1/', weight = 5 }, { url = 'http://c:1' }]\n",
+        );
+        let (two, fresh) = build_snapshot(&second, Some(&one), &mut registry, 2).unwrap();
+        let members = &two.pools[0].members;
+        assert!(
+            Arc::ptr_eq(&members[0].backend, &a),
+            "a's runtime state is adopted"
+        );
+        assert_eq!(members[0].weight, 5, "weights come from the new config");
+        assert_eq!(members[0].backend.active.load(Ordering::Relaxed), 7);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(&*fresh[0].1.url, "http://c:1");
+        assert!(Arc::ptr_eq(&one.pools[0].state, &two.pools[0].state));
+        assert_eq!(two.pools[0].state.next.load(Ordering::Relaxed), 42);
+        assert!(Arc::ptr_eq(&one.concurrency, &two.concurrency));
+    }
+
+    #[tokio::test]
+    async fn the_same_url_in_different_pools_has_independent_state() {
+        let resolved = config(
+            "listen = 'x'\n[[pools]]\nname = 'a'\nbackends = [{ url = 'http://s:1' }]\n[[pools]]\nname = 'b'\nbackends = [{ url = 'http://s:1' }]\n[[routes]]\npool = 'a'\n",
+        );
+        let (snapshot, fresh) =
+            build_snapshot(&resolved, None, &mut Registry::default(), 1).unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert!(!Arc::ptr_eq(
+            &snapshot.pools[0].members[0].backend,
+            &snapshot.pools[1].members[0].backend
+        ));
+    }
+
+    #[test]
+    fn fixed_settings_report_the_first_change() {
+        let a = Config::from_toml_str("listen = 'x'\n[[backends]]\nurl = 'http://a'\n").unwrap();
+        let b = Config::from_toml_str("listen = 'y'\n[[backends]]\nurl = 'http://a'\n").unwrap();
+        let fixed = FixedSettings::from_config(&a);
+        assert_eq!(
+            fixed.first_difference(&FixedSettings::from_config(&a)),
+            None
+        );
+        assert_eq!(
+            fixed.first_difference(&FixedSettings::from_config(&b)),
+            Some("listen")
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_waits_for_every_token() {
+        let tracker = Arc::new(Tracker::default());
+        let token = tracker.token();
+        let waiter = {
+            let tracker = tracker.clone();
+            tokio::spawn(async move { tracker.wait_idle().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(token);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

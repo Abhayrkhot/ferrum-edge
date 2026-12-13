@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Runs the ignored stress suite in release mode.
+#   scripts/run_stress.sh quick   # 5,000 requests per scenario, one iteration
+#   scripts/run_stress.sh soak    # 100,000 requests per scenario, ten iterations
+# Override with FERRUM_STRESS_REQUESTS, FERRUM_STRESS_CONCURRENCY, FERRUM_STRESS_ITERATIONS.
 set -euo pipefail
 
 profile="${1:-quick}"
@@ -18,9 +22,14 @@ case "$profile" in
     ;;
 esac
 
+# Each in-flight request holds four sockets (client, proxy inbound, proxy outbound, upstream),
+# so the common 1024 soft limit is too low for 256 concurrent clients. Raise it to the hard limit.
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+
 echo "Ferrum Edge stress profile=$profile requests=$FERRUM_STRESS_REQUESTS iterations=$iterations"
-echo "client concurrency=${FERRUM_STRESS_CONCURRENCY:-256}"
+echo "client concurrency=${FERRUM_STRESS_CONCURRENCY:-256} open-file limit=$(ulimit -n)"
+cargo build --release --tests --quiet
 for ((iteration = 1; iteration <= iterations; iteration++)); do
   echo "stress iteration $iteration/$iterations"
-  cargo test --release --test stress -- --ignored --test-threads=1
+  cargo test --release --quiet --test stress -- --ignored --test-threads=1
 done
