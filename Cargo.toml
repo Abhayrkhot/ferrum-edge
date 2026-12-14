@@ -24,7 +24,6 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12", "logging"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
 pin-project-lite = "0.2"
 rlimit = "0.10"
@@ -55,6 +54,7 @@ profiling = ["dep:pprof"]
 
 [dev-dependencies]
 axum = "0.8"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12", "logging"] }
 proptest = "1"
 rcgen = "0.13"
 tokio-stream = "0.1"

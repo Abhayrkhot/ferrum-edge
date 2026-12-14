@@ -113,3 +113,35 @@ pub(crate) fn client_config(config: Option<&UpstreamTlsConfig>) -> ProxyResult<C
         )),
     }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpstreamTlsFingerprint {
+    ca: Option<(u64, u64)>,
+    client_cert: Option<(u64, u64)>,
+    client_key: Option<(u64, u64)>,
+}
+
+/// Fingerprints the upstream TLS files on disk so reloads pick up rotated certificates/CAs
+/// without needlessly dropping warm connection pools when the files are unchanged.
+pub(crate) fn upstream_tls_fingerprint(
+    config: Option<&UpstreamTlsConfig>,
+) -> UpstreamTlsFingerprint {
+    let Some(tls) = config else {
+        return UpstreamTlsFingerprint::default();
+    };
+    UpstreamTlsFingerprint {
+        ca: file_fingerprint(tls.ca_file.as_deref()),
+        client_cert: file_fingerprint(tls.client_cert_file.as_deref()),
+        client_key: file_fingerprint(tls.client_key_file.as_deref()),
+    }
+}
+
+fn file_fingerprint(path: Option<&Path>) -> Option<(u64, u64)> {
+    let bytes = std::fs::read(path?).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some((bytes.len() as u64, hash))
+}

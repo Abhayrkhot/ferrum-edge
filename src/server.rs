@@ -221,8 +221,20 @@ fn http_builder(fixed: &FixedSettings, plane: Plane) -> auto::Builder<TokioExecu
 }
 
 fn is_resource_exhaustion(error: &std::io::Error) -> bool {
-    // EMFILE, ENFILE, ENOBUFS, ENOMEM: back off instead of spinning on accept.
-    matches!(error.raw_os_error(), Some(24 | 23 | 105 | 12))
+    // EMFILE, ENFILE, ENOBUFS, ENOMEM (and Winsock equivalents on Windows): back off instead of
+    // spinning on accept.
+    #[cfg(target_os = "linux")]
+    {
+        matches!(error.raw_os_error(), Some(24 | 23 | 105 | 12))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        matches!(error.raw_os_error(), Some(24 | 23 | 55 | 12))
+    }
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(10024 | 10055 | 8))
+    }
 }
 
 async fn accept_loop(

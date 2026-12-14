@@ -126,7 +126,10 @@ pub struct PoolSettingsConfig {
     pub circuit_breaker_max_cooldown_ms: Option<u64>,
     /// Trial requests admitted while half-open; that many successes close the circuit.
     pub half_open_requests: Option<u32>,
+    /// Decay time constant (tau) for Peak-EWMA latency tracking, in milliseconds.
+    pub ewma_decay_ms: Option<u64>,
     pub retry: Option<RetryConfig>,
+    pub hedging: Option<HedgingConfig>,
     pub upstream_tls: Option<UpstreamTlsConfig>,
 }
 
@@ -138,6 +141,7 @@ pub enum Policy {
     WeightedRoundRobin,
     LeastConnections,
     PowerOfTwoChoices,
+    PeakEwma,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -146,6 +150,7 @@ pub enum UpstreamProtocol {
     #[default]
     Http1,
     Http2,
+    Adaptive,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -162,6 +167,46 @@ pub struct RetryConfig {
     pub backoff_max_ms: Option<u64>,
     /// Request bodies up to this size (by Content-Length) are buffered so they can be replayed.
     pub max_replay_body_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HedgingConfig {
+    /// Enable speculative hedged requests for idempotent requests when latency exceeds threshold.
+    pub enabled: Option<bool>,
+    /// Fixed delay before launching a hedge. When omitted, uses the pool's adaptive latency quantile.
+    pub delay_ms: Option<u64>,
+    /// Maximum parallel attempts (initial + hedges), in 1..=4.
+    pub max_attempts: Option<u32>,
+    /// Floor for adaptive hedge delay, in milliseconds.
+    pub min_delay_ms: Option<u64>,
+    /// Ceiling for adaptive hedge delay, in milliseconds.
+    pub max_delay_ms: Option<u64>,
+    /// Adaptive target quantile (e.g. 0.95) when `delay_ms` is omitted.
+    pub quantile: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowConfig {
+    /// Target pool that receives mirrored traffic.
+    pub pool: String,
+    /// Fraction of matching requests mirrored in (0.0, 1.0].
+    pub sample_rate: Option<f64>,
+    /// HTTP methods eligible for mirroring; defaults to idempotent methods (GET, HEAD, OPTIONS).
+    pub methods: Option<Vec<String>>,
+    /// Maximum concurrent in-flight shadow requests; excess are dropped without waiting.
+    pub max_inflight: Option<usize>,
+    /// Timeout for shadow requests; defaults to the shadow pool's `request_timeout_ms`.
+    pub timeout_ms: Option<u64>,
+    /// Maximum request body size buffered for shadowing.
+    pub max_body_bytes: Option<usize>,
+    /// Minimum shadow samples before autonomous canary halting can trip; 0 disables auto-halt.
+    pub auto_halt_min_samples: Option<u64>,
+    /// Halt mirroring when shadow 5xx rate exceeds primary 5xx rate by more than this delta.
+    pub auto_halt_5xx_delta: Option<f64>,
+    /// Halt mirroring when shadow average latency exceeds `primary_avg * ratio`.
+    pub auto_halt_latency_ratio: Option<f64>,
 }
 
 /// Failure classes a retry may be attempted for.
@@ -222,6 +267,7 @@ pub struct RouteConfig {
     #[serde(default)]
     pub preserve_host: bool,
     pub rate_limit: Option<RateLimitConfig>,
+    pub shadow: Option<ShadowConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -322,6 +368,17 @@ pub mod defaults {
     pub const RETRY_BACKOFF_BASE_MS: u64 = 10;
     pub const RETRY_BACKOFF_MAX_MS: u64 = 100;
     pub const MAX_REPLAY_BODY_BYTES: usize = 64 * 1024;
+    pub const EWMA_DECAY_MS: u64 = 10_000;
+    pub const HEDGE_MAX_ATTEMPTS: u32 = 2;
+    pub const HEDGE_MIN_DELAY_MS: u64 = 5;
+    pub const HEDGE_MAX_DELAY_MS: u64 = 1_000;
+    pub const HEDGE_QUANTILE: f64 = 0.95;
+    pub const SHADOW_SAMPLE_RATE: f64 = 0.05;
+    pub const SHADOW_MAX_INFLIGHT: usize = 256;
+    pub const SHADOW_MAX_BODY_BYTES: usize = 64 * 1024;
+    pub const SHADOW_AUTO_HALT_MIN_SAMPLES: u64 = 50;
+    pub const SHADOW_AUTO_HALT_5XX_DELTA: f64 = 0.02;
+    pub const SHADOW_AUTO_HALT_LATENCY_RATIO: f64 = 3.0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -370,11 +427,23 @@ pub(crate) struct PoolLimits {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PoolSettings {
     pub policy: Policy,
+    pub ewma_decay: Duration,
     pub request_timeout: Duration,
     pub transport: TransportSettings,
     pub health: HealthSettings,
     pub breaker: BreakerSettings,
     pub retry: RetrySettings,
+    pub hedging: HedgingSettings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HedgingSettings {
+    pub enabled: bool,
+    pub delay: Option<Duration>,
+    pub max_attempts: u32,
+    pub min_delay: Duration,
+    pub max_delay: Duration,
+    pub quantile: f64,
 }
 
 /// Everything that determines how upstream connections are made. Pools whose transport is
@@ -450,6 +519,20 @@ pub(crate) struct ResolvedRoute {
     pub timeout: Option<Duration>,
     pub preserve_host: bool,
     pub rate_limit: Option<RateLimitSpec>,
+    pub shadow: Option<ShadowSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShadowSpec {
+    pub pool: String,
+    pub sample_rate: f64,
+    pub methods: Vec<http::Method>,
+    pub max_inflight: usize,
+    pub timeout: Option<Duration>,
+    pub max_body_bytes: usize,
+    pub auto_halt_min_samples: u64,
+    pub auto_halt_5xx_delta: f64,
+    pub auto_halt_latency_ratio: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -648,6 +731,7 @@ impl Config {
                 timeout: None,
                 preserve_host: false,
                 rate_limit: None,
+                shadow: None,
             }]);
         }
         let mut names = HashSet::new();
@@ -668,12 +752,12 @@ impl Config {
             let Some(target) = pools.iter().find(|candidate| candidate.name == pool) else {
                 return Err(ProxyError::UnknownPool { route: name, pool });
             };
-            if route.preserve_host && target.settings.transport.protocol == UpstreamProtocol::Http2
+            if route.preserve_host && target.settings.transport.protocol != UpstreamProtocol::Http1
             {
                 // HTTP/2 carries the host in :authority, which must name the connection's target;
                 // a different Host header would be invalid (RFC 9113 section 8.3.1).
                 return Err(invalid(
-                    "preserve_host is not supported for pools with protocol = \"http2\"".into(),
+                    "preserve_host is only supported for pools with protocol = \"http1\"".into(),
                 ));
             }
             let host = route
@@ -726,6 +810,11 @@ impl Config {
                 .as_ref()
                 .map(|limit| resolve_rate_limit(&name, limit))
                 .transpose()?;
+            let shadow = route
+                .shadow
+                .as_ref()
+                .map(|shadow| resolve_shadow(&name, &pool, shadow, pools))
+                .transpose()?;
             routes.push(ResolvedRoute {
                 name,
                 pool,
@@ -736,6 +825,7 @@ impl Config {
                 timeout,
                 preserve_host: route.preserve_host,
                 rate_limit,
+                shadow,
             });
         }
         Ok(routes)
@@ -784,7 +874,7 @@ fn resolve_settings(
     )?;
     let health_path =
         pick!(health_check_path).unwrap_or_else(|| defaults::HEALTH_CHECK_PATH.into());
-    if !health_path.starts_with('/') {
+    if !health_path.starts_with('/') || health_path.parse::<http::uri::PathAndQuery>().is_err() {
         return Err(ProxyError::InvalidHealthCheckPath { path: health_path });
     }
     let health_interval_ms = nonzero(
@@ -821,9 +911,15 @@ fn resolve_settings(
             field: "half_open_requests",
         });
     }
+    let ewma_decay_ms = nonzero(
+        "ewma_decay_ms",
+        pick!(ewma_decay_ms).unwrap_or(defaults::EWMA_DECAY_MS),
+    )?;
     let retry = resolve_retry(top.retry.as_ref(), pool.retry.as_ref())?;
+    let hedging = resolve_hedging(top.hedging.as_ref(), pool.hedging.as_ref())?;
     Ok(PoolSettings {
         policy: pick!(load_balancing).unwrap_or_default(),
+        ewma_decay: Duration::from_millis(ewma_decay_ms),
         request_timeout: Duration::from_millis(request_timeout_ms),
         transport: TransportSettings {
             protocol: pick!(protocol).unwrap_or_default(),
@@ -849,6 +945,7 @@ fn resolve_settings(
             half_open_requests,
         },
         retry,
+        hedging,
     })
 }
 
@@ -892,12 +989,140 @@ fn resolve_retry(
     })
 }
 
+fn resolve_hedging(
+    top: Option<&HedgingConfig>,
+    pool: Option<&HedgingConfig>,
+) -> ProxyResult<HedgingSettings> {
+    macro_rules! pick {
+        ($field:ident) => {
+            pool.and_then(|hedging| hedging.$field)
+                .or_else(|| top.and_then(|hedging| hedging.$field))
+        };
+    }
+    let invalid = |reason: &str| ProxyError::InvalidHedging {
+        reason: reason.into(),
+    };
+    let enabled = pick!(enabled).unwrap_or(false);
+    let max_attempts = pick!(max_attempts).unwrap_or(defaults::HEDGE_MAX_ATTEMPTS);
+    if !(1..=4).contains(&max_attempts) {
+        return Err(invalid("max_attempts must be between 1 and 4"));
+    }
+    let delay = match pick!(delay_ms) {
+        Some(0) => return Err(invalid("delay_ms must be greater than zero")),
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => None,
+    };
+    let min_delay_ms = pick!(min_delay_ms).unwrap_or(defaults::HEDGE_MIN_DELAY_MS);
+    let max_delay_ms = pick!(max_delay_ms).unwrap_or(defaults::HEDGE_MAX_DELAY_MS);
+    if min_delay_ms == 0 {
+        return Err(invalid("min_delay_ms must be greater than zero"));
+    }
+    if min_delay_ms > max_delay_ms {
+        return Err(invalid("min_delay_ms must not exceed max_delay_ms"));
+    }
+    let quantile = pick!(quantile).unwrap_or(defaults::HEDGE_QUANTILE);
+    if !quantile.is_finite() || !(0.5..=0.999).contains(&quantile) {
+        return Err(invalid("quantile must be in [0.5, 0.999]"));
+    }
+    Ok(HedgingSettings {
+        enabled,
+        delay,
+        max_attempts,
+        min_delay: Duration::from_millis(min_delay_ms),
+        max_delay: Duration::from_millis(max_delay_ms),
+        quantile,
+    })
+}
+
+fn resolve_shadow(
+    route: &str,
+    primary_pool: &str,
+    shadow: &ShadowConfig,
+    pools: &[ResolvedPool],
+) -> ProxyResult<ShadowSpec> {
+    let invalid = |reason: String| ProxyError::InvalidShadow {
+        route: route.into(),
+        reason,
+    };
+    if shadow.pool == primary_pool {
+        return Err(invalid(
+            "shadow.pool cannot be the same as the route's primary pool".into(),
+        ));
+    }
+    if !pools.iter().any(|candidate| candidate.name == shadow.pool) {
+        return Err(invalid(format!("unknown shadow pool {}", shadow.pool)));
+    }
+    let sample_rate = shadow.sample_rate.unwrap_or(defaults::SHADOW_SAMPLE_RATE);
+    if !sample_rate.is_finite() || sample_rate <= 0.0 || sample_rate > 1.0 {
+        return Err(invalid(format!(
+            "sample_rate must be in (0.0, 1.0], got {sample_rate}"
+        )));
+    }
+    let max_inflight = shadow.max_inflight.unwrap_or(defaults::SHADOW_MAX_INFLIGHT);
+    if max_inflight == 0 {
+        return Err(invalid("max_inflight must be greater than zero".into()));
+    }
+    let timeout = match shadow.timeout_ms {
+        Some(0) => return Err(invalid("timeout_ms must be greater than zero".into())),
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => None,
+    };
+    let max_body_bytes = shadow
+        .max_body_bytes
+        .unwrap_or(defaults::SHADOW_MAX_BODY_BYTES);
+    let methods = match &shadow.methods {
+        Some(list) => {
+            if list.is_empty() {
+                return Err(invalid("methods must not be empty".into()));
+            }
+            let mut parsed = Vec::with_capacity(list.len());
+            for raw in list {
+                let method = http::Method::from_bytes(raw.trim().as_bytes())
+                    .map_err(|_| invalid(format!("invalid HTTP method {raw:?}")))?;
+                parsed.push(method);
+            }
+            parsed
+        }
+        None => vec![http::Method::GET, http::Method::HEAD, http::Method::OPTIONS],
+    };
+    let auto_halt_min_samples = shadow
+        .auto_halt_min_samples
+        .unwrap_or(defaults::SHADOW_AUTO_HALT_MIN_SAMPLES);
+    let auto_halt_5xx_delta = shadow
+        .auto_halt_5xx_delta
+        .unwrap_or(defaults::SHADOW_AUTO_HALT_5XX_DELTA);
+    if !auto_halt_5xx_delta.is_finite() || !(0.0..=1.0).contains(&auto_halt_5xx_delta) {
+        return Err(invalid(format!(
+            "auto_halt_5xx_delta must be in [0.0, 1.0], got {auto_halt_5xx_delta}"
+        )));
+    }
+    let auto_halt_latency_ratio = shadow
+        .auto_halt_latency_ratio
+        .unwrap_or(defaults::SHADOW_AUTO_HALT_LATENCY_RATIO);
+    if !auto_halt_latency_ratio.is_finite() || auto_halt_latency_ratio < 1.0 {
+        return Err(invalid(format!(
+            "auto_halt_latency_ratio must be >= 1.0, got {auto_halt_latency_ratio}"
+        )));
+    }
+    Ok(ShadowSpec {
+        pool: shadow.pool.clone(),
+        sample_rate,
+        methods,
+        max_inflight,
+        timeout,
+        max_body_bytes,
+        auto_halt_min_samples,
+        auto_halt_5xx_delta,
+        auto_halt_latency_ratio,
+    })
+}
+
 fn resolve_rate_limit(route: &str, limit: &RateLimitConfig) -> ProxyResult<RateLimitSpec> {
     let rps = limit.requests_per_second;
-    if !rps.is_finite() || rps <= 0.0 || rps > 1e9 {
+    if !rps.is_finite() || !(1e-6..=1e9).contains(&rps) {
         return Err(ProxyError::InvalidRateLimit {
             route: route.into(),
-            reason: format!("requests_per_second must be in (0, 1e9], got {rps}"),
+            reason: format!("requests_per_second must be in [1e-6, 1e9], got {rps}"),
         });
     }
     let burst = limit.burst.unwrap_or_else(|| rps.ceil().max(1.0) as u32);
@@ -1169,6 +1394,11 @@ mod tests {
                 |e| matches!(e, ProxyError::InvalidHealthCheckPath { .. }),
             ),
             (
+                "invalid uri health path",
+                format!("{base}health_check_path = '/health check'\n{}", BACKENDS),
+                |e| matches!(e, ProxyError::InvalidHealthCheckPath { .. }),
+            ),
+            (
                 "unsupported scheme",
                 format!("{base}[[backends]]\nurl = 'ftp://a'\n"),
                 |e| matches!(e, ProxyError::UnsupportedBackendScheme { .. }),
@@ -1282,6 +1512,14 @@ mod tests {
                 |e| matches!(e, ProxyError::InvalidRateLimit { .. }),
             ),
             (
+                "sub-micro rate",
+                format!(
+                    "{}[[routes]]\nrate_limit = {{ requests_per_second = 1e-9 }}\n",
+                    minimal()
+                ),
+                |e| matches!(e, ProxyError::InvalidRateLimit { .. }),
+            ),
+            (
                 "retry attempts",
                 format!("{base}[retry]\nattempts = 9\n{}", BACKENDS),
                 |e| matches!(e, ProxyError::InvalidRetry { .. }),
@@ -1299,6 +1537,56 @@ mod tests {
                     "{base}[[pools]]\nname = 'a'\nmax_concurrent_requests = 0\nbackends = [{{ url = 'http://a' }}]\n"
                 ),
                 |e| matches!(e, ProxyError::ZeroLimit { .. }),
+            ),
+            (
+                "zero ewma decay",
+                format!("{base}ewma_decay_ms = 0\n{BACKENDS}"),
+                |e| {
+                    matches!(
+                        e,
+                        ProxyError::ZeroDuration {
+                            field: "ewma_decay_ms"
+                        }
+                    )
+                },
+            ),
+            (
+                "invalid hedging attempts",
+                format!("{base}[hedging]\nenabled = true\nmax_attempts = 5\n{BACKENDS}"),
+                |e| matches!(e, ProxyError::InvalidHedging { .. }),
+            ),
+            (
+                "invalid hedging quantile",
+                format!("{base}[hedging]\nenabled = true\nquantile = 1.5\n{BACKENDS}"),
+                |e| matches!(e, ProxyError::InvalidHedging { .. }),
+            ),
+            (
+                "shadow same pool",
+                format!(
+                    "{base}[[pools]]\nname = 'a'\nbackends = [{{ url = 'http://a' }}]\n[[routes]]\npool = 'a'\nshadow = {{ pool = 'a' }}\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidShadow { .. }),
+            ),
+            (
+                "shadow unknown pool",
+                format!(
+                    "{base}[[pools]]\nname = 'a'\nbackends = [{{ url = 'http://a' }}]\n[[routes]]\npool = 'a'\nshadow = {{ pool = 'missing' }}\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidShadow { .. }),
+            ),
+            (
+                "shadow zero sample rate",
+                format!(
+                    "{base}[[pools]]\nname = 'a'\nbackends = [{{ url = 'http://a' }}]\n[[pools]]\nname = 'b'\nbackends = [{{ url = 'http://b' }}]\n[[routes]]\npool = 'a'\nshadow = {{ pool = 'b', sample_rate = 0.0 }}\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidShadow { .. }),
+            ),
+            (
+                "shadow bad latency ratio",
+                format!(
+                    "{base}[[pools]]\nname = 'a'\nbackends = [{{ url = 'http://a' }}]\n[[pools]]\nname = 'b'\nbackends = [{{ url = 'http://b' }}]\n[[routes]]\npool = 'a'\nshadow = {{ pool = 'b', auto_halt_latency_ratio = 0.5 }}\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidShadow { .. }),
             ),
         ];
         for (name, text, expected) in cases {

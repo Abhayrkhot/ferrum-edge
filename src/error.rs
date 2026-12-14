@@ -65,6 +65,10 @@ pub enum ProxyError {
     InvalidRoute { route: String, reason: String },
     #[error("invalid retry policy: {reason}")]
     InvalidRetry { reason: String },
+    #[error("invalid hedging policy: {reason}")]
+    InvalidHedging { reason: String },
+    #[error("route {route} has an invalid shadow configuration: {reason}")]
+    InvalidShadow { route: String, reason: String },
     #[error("route {route} has an invalid rate limit: {reason}")]
     InvalidRateLimit { route: String, reason: String },
     #[error("TLS configuration for {context}: {reason}")]

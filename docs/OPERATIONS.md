@@ -41,6 +41,7 @@ request.
 | `GET /_proxy/metrics` | Prometheus text format |
 | `GET /_proxy/status` | JSON: generation, pools, backends (health, circuit, in-flight, counts), routes |
 | `POST /_proxy/reload` | same as SIGHUP; 200 with the new generation, 422 with the error |
+| `POST /_proxy/shadow/reset` | reset halted shadow canary state across all shadow routes (or `POST /_proxy/shadow/<route>/reset` for one route) |
 
 ## Metrics
 
@@ -56,9 +57,13 @@ request.
 | `ferrum_backend_up` | gauge | 1 when passing active health checks |
 | `ferrum_backend_available` | gauge | 1 when selectable (healthy and circuit admits) |
 | `ferrum_backend_breaker_state` | gauge | 0 closed, 1 open, 2 half-open |
-| `ferrum_backend_active_requests`, `ferrum_backend_weight` | gauge | |
+| `ferrum_backend_active_requests`, `ferrum_backend_weight`, `ferrum_backend_ewma_seconds` | gauge | |
 | `ferrum_pool_retries_total` | counter | `pool`, `reason` |
 | `ferrum_pool_retry_budget_exhausted_total` | counter | `pool` |
+| `ferrum_pool_hedges_total`, `ferrum_pool_hedge_wins_total`, `ferrum_pool_hedge_budget_exhausted_total` | counter | `pool` |
+| `ferrum_shadow_requests_total` | counter | `route`, `pool`, `result` |
+| `ferrum_shadow_drift_total` | counter | `route`, `kind` |
+| `ferrum_shadow_halted` | gauge | `route` |
 | `ferrum_pool_no_healthy_backend_total`, `ferrum_pool_queue_full_total`, `ferrum_pool_queue_timeout_total` | counter | `pool` |
 | `ferrum_pool_queue_depth`, `ferrum_pool_available_slots` | gauge | `pool` |
 | `ferrum_connections_active`, `ferrum_connections_total` | gauge, counter | |

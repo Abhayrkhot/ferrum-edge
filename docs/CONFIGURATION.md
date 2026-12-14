@@ -71,8 +71,9 @@ top-level `backends` and an explicit pool named `default` is an error.
 
 | key | default | meaning |
 |---|---|---|
-| `load_balancing` | `round_robin` | `round_robin`, `weighted_round_robin`, `least_connections`, `power_of_two_choices` |
-| `protocol` | `http1` | `http2` speaks h2c to `http://` and ALPN h2 to `https://` backends |
+| `load_balancing` | `round_robin` | `round_robin`, `weighted_round_robin`, `least_connections`, `power_of_two_choices`, `peak_ewma` |
+| `ewma_decay_ms` | `10000` | decay window ($\tau$) for `peak_ewma` latency estimation |
+| `protocol` | `http1` | `http1`, `http2` (h2c or ALPN h2), or `adaptive` (ALPN `h2`/`http/1.1` over TLS, `http1` over cleartext) |
 | `request_timeout_ms` | `5000` | time for the upstream to return response headers once the request body is sent; while a streamed body uploads it bounds the gap between body chunks instead (a stalled upload gets 408 and is not counted against the backend) |
 | `connect_timeout_ms` | `min(1000, request_timeout_ms)` | TCP connect timeout |
 | `max_idle_connections_per_backend` | `512` | pooled keep-alive connections per backend; `0` disables pooling |
@@ -105,6 +106,19 @@ Merged field by field: a pool's `[pools.retry]` overrides only the keys it sets.
 `connect_failure` is retried for any method (the request was never sent). Everything else is
 retried only for idempotent methods.
 
+### `[hedging]` / `[pools.hedging]`
+
+Speculative hedged requests for idempotent requests with replayable bodies, sharing the pool's retry budget.
+
+| key | default | meaning |
+|---|---|---|
+| `enabled` | `false` | enable hedged requests |
+| `delay_ms` | adaptive | fixed trigger delay; when omitted, uses the pool's estimated `quantile` latency |
+| `max_attempts` | `2` | maximum parallel legs (1 to 4), each on a different backend |
+| `min_delay_ms` | `5` | floor for adaptive hedge delay |
+| `max_delay_ms` | `1000` | ceiling for adaptive hedge delay |
+| `quantile` | `0.95` | latency quantile used when `delay_ms` is omitted (0.5 to 0.999) |
+
 ### `[pools.upstream_tls]`
 
 | key | meaning |
@@ -127,8 +141,23 @@ request goes to the pool named `default` (or the only pool).
 | `strip_prefix` | `false` | remove the matched prefix before forwarding |
 | `prefix_rewrite` | none | replace the matched prefix, e.g. `/v2` to `/api` |
 | `timeout_ms` | pool's | overrides `request_timeout_ms` |
-| `preserve_host` | `false` | forward the client's host (the request target's authority, else the Host header) instead of the backend authority; not allowed for `http2` pools |
+| `preserve_host` | `false` | forward the client's host (the request target's authority, else the Host header) instead of the backend authority; requires `protocol = "http1"` |
 | `rate_limit` | none | `{ requests_per_second = 100.0, burst = 200, key = "client_ip" }` |
+| `shadow` | none | asynchronous traffic mirroring with autonomous canary drift halting |
+
+### `[routes.shadow]`
+
+| key | default | meaning |
+|---|---|---|
+| `pool` | required | target shadow pool (must differ from route's primary pool) |
+| `sample_rate` | `0.05` | fraction of matching requests mirrored `(0.0, 1.0]` |
+| `methods` | `["GET", "HEAD", "OPTIONS"]` | HTTP methods eligible for mirroring |
+| `max_inflight` | `256` | concurrent shadow request bound; excess mirrors are dropped |
+| `timeout_ms` | pool's | timeout for mirrored requests |
+| `max_body_bytes` | `65536` | maximum replayable body size mirrored |
+| `auto_halt_min_samples` | `50` | minimum comparisons before auto-halt can trip (`0` disables) |
+| `auto_halt_5xx_delta` | `0.02` | halt when shadow 5xx rate exceeds primary 5xx rate by this delta |
+| `auto_halt_latency_ratio` | `3.0` | halt when shadow average latency exceeds `primary_avg * ratio` |
 
 Rate-limit keys: `client_ip` (the right-most entry of the last `X-Forwarded-For` line when
 forwarded headers are trusted, else the TCP peer), `route` (one bucket for the route), or `header:<name>` (for example

@@ -32,12 +32,14 @@ mod ratelimit;
 mod retry;
 mod runtime;
 mod server;
+mod shadow;
 mod tls;
 mod trace;
 mod upgrade;
 
 pub use config::{
-    BackendConfig, Config, Policy, PoolConfig, RateLimitKey, RetryOn, RouteConfig, UpstreamProtocol,
+    BackendConfig, Config, HedgingConfig, Policy, PoolConfig, RateLimitKey, RetryOn, RouteConfig,
+    ShadowConfig, UpstreamProtocol,
 };
 pub use error::{ProxyError, ProxyResult};
 pub use server::{Proxy, ProxyHandle, serve, serve_with_shutdown, shutdown_signal};

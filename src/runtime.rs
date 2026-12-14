@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::{
+    balancer::PeakEwma,
     breaker::Breaker,
     client::{UpstreamClient, build_client},
     config::{
@@ -37,6 +38,7 @@ use crate::{
     metrics::{BackendMetrics, GlobalMetrics, PoolMetrics, RouteMetrics},
     ratelimit::RateLimiter,
     retry::RetryBudget,
+    shadow::{ShadowRoute, ShadowState},
     tls,
 };
 
@@ -101,6 +103,7 @@ pub(crate) struct Backend {
     pub host_header: HeaderValue,
     pub health: HealthState,
     pub breaker: Breaker,
+    pub ewma: PeakEwma,
     pub active: AtomicUsize,
     pub metrics: BackendMetrics,
 }
@@ -115,6 +118,7 @@ impl Backend {
             host_header: HeaderValue::from_static(authority),
             health: HealthState::default(),
             breaker: Breaker::default(),
+            ewma: PeakEwma::default(),
             active: AtomicUsize::new(0),
             metrics: BackendMetrics::default(),
         }
@@ -146,6 +150,8 @@ pub(crate) struct PoolState {
     /// When the pool's last health-check round started (`Clock` ms, 0 = never), so a checker
     /// restarted by a reload keeps the original schedule instead of starting over.
     pub last_probe_ms: AtomicU64,
+    /// Cached adaptive hedge delay in microseconds (0 = uninitialized).
+    pub hedge_delay_us: AtomicU64,
 }
 
 pub(crate) struct Pool {
@@ -153,8 +159,49 @@ pub(crate) struct Pool {
     pub members: Vec<Member>,
     pub settings: PoolSettings,
     pub client: UpstreamClient,
+    pub tls_fingerprint: tls::UpstreamTlsFingerprint,
     pub state: Arc<PoolState>,
     pub limiter: Option<Arc<PoolLimiter>>,
+}
+
+impl Pool {
+    /// Returns the delay before launching a speculative hedged request.
+    ///
+    /// When `hedging.delay` is configured, returns it directly. Otherwise reads the cached
+    /// quantile estimate from the pool's latency histograms and refreshes it periodically.
+    pub fn effective_hedge_delay(&self) -> Duration {
+        let hedging = &self.settings.hedging;
+        if let Some(fixed) = hedging.delay {
+            return fixed;
+        }
+        let min_us = u64::try_from(hedging.min_delay.as_micros()).unwrap_or(u64::MAX);
+        let max_us = u64::try_from(hedging.max_delay.as_micros()).unwrap_or(u64::MAX);
+        let cached = self.state.hedge_delay_us.load(Ordering::Relaxed);
+        if cached == 0 || fastrand::u8(..64) == 0 {
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for member in &self.members {
+                if let Some(q_us) = member
+                    .backend
+                    .metrics
+                    .response_time
+                    .quantile_us(hedging.quantile)
+                {
+                    sum = sum.saturating_add(q_us);
+                    count += 1;
+                }
+            }
+            if let Some(avg) = sum.checked_div(count) {
+                let estimated = avg.clamp(min_us, max_us);
+                self.state
+                    .hedge_delay_us
+                    .store(estimated, Ordering::Relaxed);
+                return Duration::from_micros(estimated);
+            }
+            return hedging.max_delay;
+        }
+        Duration::from_micros(cached.clamp(min_us, max_us))
+    }
 }
 
 pub(crate) struct Route {
@@ -166,6 +213,7 @@ pub(crate) struct Route {
     pub timeout: Option<Duration>,
     pub preserve_host: bool,
     pub rate_limit: Option<Arc<RateLimiter>>,
+    pub shadow: Option<ShadowRoute>,
     pub pool: Arc<Pool>,
     pub metrics: Arc<RouteMetrics>,
     spec: ResolvedRoute,
@@ -271,6 +319,7 @@ impl Snapshot {
 struct Registry {
     pool_states: HashMap<String, Arc<PoolState>>,
     route_metrics: HashMap<String, Arc<RouteMetrics>>,
+    shadow_states: HashMap<String, Arc<ShadowState>>,
 }
 
 /// Settings fixed for the life of the process; a reload that changes them is refused.
@@ -592,14 +641,23 @@ fn build_snapshot(
                 .backends
                 .iter()
                 .any(|backend| backend.scheme == http::uri::Scheme::HTTPS);
+        let tls_fingerprint = tls::upstream_tls_fingerprint(spec.settings.transport.tls.as_ref());
         let client = match old {
             Some(old)
                 if old.settings.transport == spec.settings.transport
-                    && matches!(old.client, UpstreamClient::Https(_)) == https =>
+                    && old.tls_fingerprint == tls_fingerprint
+                    && old.client.is_https() == https =>
             {
                 old.client.clone()
             }
-            _ => build_client(&spec.settings.transport, https)?,
+            _ => {
+                let authorities: Vec<_> = spec
+                    .backends
+                    .iter()
+                    .map(|backend| backend.authority.clone())
+                    .collect();
+                build_client(&spec.settings.transport, https, &authorities)?
+            }
         };
         let state = registry
             .pool_states
@@ -633,6 +691,7 @@ fn build_snapshot(
             members,
             settings: spec.settings.clone(),
             client,
+            tls_fingerprint,
             state,
             limiter,
         });
@@ -665,6 +724,35 @@ fn build_snapshot(
             .entry(spec.name.clone())
             .or_default()
             .clone();
+        let shadow = match &spec.shadow {
+            Some(shadow_spec) => {
+                let shadow_pool = pools
+                    .iter()
+                    .find(|candidate| *candidate.name == *shadow_spec.pool)
+                    .expect("shadow pools were validated against pools")
+                    .clone();
+                let shadow_state = match old.and_then(|o| o.spec.shadow.as_ref()) {
+                    Some(prev) if prev.pool == shadow_spec.pool => registry
+                        .shadow_states
+                        .entry(spec.name.clone())
+                        .or_default()
+                        .clone(),
+                    _ => {
+                        let fresh_state = Arc::new(ShadowState::default());
+                        registry
+                            .shadow_states
+                            .insert(spec.name.clone(), fresh_state.clone());
+                        fresh_state
+                    }
+                };
+                Some(ShadowRoute {
+                    spec: shadow_spec.clone(),
+                    pool: shadow_pool,
+                    state: shadow_state,
+                })
+            }
+            None => None,
+        };
         routes.push(Arc::new(Route {
             name: spec.name.as_str().into(),
             host: spec.host.clone(),
@@ -674,6 +762,7 @@ fn build_snapshot(
             timeout: spec.timeout,
             preserve_host: spec.preserve_host,
             rate_limit,
+            shadow,
             pool,
             metrics,
             spec: spec.clone(),
@@ -686,6 +775,12 @@ fn build_snapshot(
     registry
         .route_metrics
         .retain(|name, _| resolved.routes.iter().any(|route| route.name == *name));
+    registry.shadow_states.retain(|name, _| {
+        resolved
+            .routes
+            .iter()
+            .any(|route| route.name == *name && route.shadow.is_some())
+    });
 
     Ok((
         Snapshot {

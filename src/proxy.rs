@@ -10,8 +10,11 @@
 //! core increment the same reference counts, which showed up as the largest cost in profiles.
 
 use std::{
+    future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{Arc, atomic::Ordering},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -22,7 +25,7 @@ use http::{
     uri::{self, PathAndQuery},
 };
 use http_body::Body as _;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::{body::Incoming, upgrade::OnUpgrade};
 use smallvec::SmallVec;
 use tokio::{sync::OwnedSemaphorePermit, time};
@@ -36,6 +39,7 @@ use crate::{
         empty, full,
     },
     breaker::{Breaker, Ticket},
+    client::ResponseFuture,
     config::{BreakerSettings, RetryOn, UpstreamProtocol},
     headers::{self, X_REQUEST_ID},
     limits::Shed,
@@ -43,6 +47,7 @@ use crate::{
     ratelimit::Decision,
     retry,
     runtime::{Backend, Pool, Snapshot},
+    shadow::{self, MirroredRequest, PrimaryOutcome},
     trace::{TRACEPARENT, TraceContext},
     upgrade,
 };
@@ -192,7 +197,7 @@ pub(crate) async fn handle(
         .or_else(|| parts.headers.get(HOST).cloned());
     headers::remove_hop_by_hop(
         &mut parts.headers,
-        settings.transport.protocol == UpstreamProtocol::Http2,
+        settings.transport.protocol != UpstreamProtocol::Http1,
     );
     headers::set_forwarded_for(&mut parts.headers, &conn.peer_ip, trust);
     headers::set_forwarded_proto_host(&mut parts.headers, conn.tls, original_host.as_ref(), trust);
@@ -215,7 +220,7 @@ pub(crate) async fn handle(
         }
     }
     let version = match settings.transport.protocol {
-        UpstreamProtocol::Http1 => Version::HTTP_11,
+        UpstreamProtocol::Http1 | UpstreamProtocol::Adaptive => Version::HTTP_11,
         UpstreamProtocol::Http2 => Version::HTTP_2,
     };
     let timeout = route.timeout.unwrap_or(settings.request_timeout);
@@ -231,7 +236,8 @@ pub(crate) async fn handle(
         && content_length(&parts.headers)
             .is_some_and(|length| length <= settings.retry.max_replay_body_bytes as u64)
     {
-        match time::timeout(timeout, body.collect()).await {
+        let limited = Limited::new(body, settings.retry.max_replay_body_bytes);
+        match time::timeout(timeout, limited.collect()).await {
             Ok(Ok(collected)) => Outbound::Buffered(collected.to_bytes()),
             Ok(Err(_)) => {
                 metrics.reject(Reject::BadRequest);
@@ -253,10 +259,70 @@ pub(crate) async fn handle(
     };
     let upload = outbound.progress();
 
-    if max_attempts > 1 {
+    let idempotent = retry::is_idempotent(&parts.method);
+    if let Some(shadow_route) = &route.shadow {
+        if shadow_route.state.is_halted() {
+            shadow_route
+                .state
+                .halted_skipped
+                .fetch_add(1, Ordering::Relaxed);
+        } else if shadow_route.matches_method(&parts.method)
+            && fastrand::f64() < shadow_route.spec.sample_rate
+            && let Some(shadow_body) = outbound.shadow_body(shadow_route.spec.max_body_bytes)
+        {
+            match shadow_route
+                .state
+                .try_acquire(shadow_route.spec.max_inflight)
+            {
+                Some(permit) => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    ex.shadow_tx = Some(tx);
+                    shadow::spawn_mirror(MirroredRequest {
+                        route_name: route.name.clone(),
+                        shadow: shadow_route.clone(),
+                        permit,
+                        clock: snap.clock,
+                        method: parts.method.clone(),
+                        path_and_query: path_and_query.clone(),
+                        headers: parts.headers.clone(),
+                        body: shadow_body,
+                        primary_rx: rx,
+                    });
+                }
+                None => {
+                    shadow_route.state.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let hedging_active = settings.hedging.enabled
+        && settings.hedging.max_attempts > 1
+        && idempotent
+        && outbound.replayable()
+        && downstream_upgrade.is_none();
+
+    if max_attempts > 1 || hedging_active {
         pool.state.retry_budget.deposit(&settings.retry);
     }
-    let idempotent = retry::is_idempotent(&parts.method);
+
+    if hedging_active {
+        let preserve_host = route.preserve_host;
+        return execute_hedged(
+            ex,
+            route_index,
+            &mut parts.headers,
+            &parts.method,
+            &path_and_query,
+            version,
+            preserve_host,
+            &mut outbound,
+            timeout,
+            max_attempts,
+        )
+        .await;
+    }
+
     let mut tried: SmallVec<[usize; 4]> = SmallVec::new();
     let mut failure: Option<(StatusCode, &'static str)> = None;
     // A retry's target is chosen (and its budget spent) before the failed attempt is given up,
@@ -337,6 +403,8 @@ pub(crate) async fn handle(
             },
         };
         let elapsed = sent.elapsed();
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let penalty_us = elapsed_us.max((timeout.as_micros() as u64) / 2);
         backend.metrics.response_time.observe(elapsed);
         ex.upstream_time = Some(elapsed);
         let now_ms = snap.clock.now_ms();
@@ -346,10 +414,16 @@ pub(crate) async fn handle(
                 let status = response.status();
                 if !status.is_server_error() {
                     backend.metrics.record(Outcome::Success);
+                    backend
+                        .ewma
+                        .observe(elapsed_us, now_ms, settings.ewma_decay);
                     ticket.success(&settings.breaker);
                     return forward(ex, response, downstream_upgrade.take());
                 }
                 backend.metrics.record(Outcome::Http5xx);
+                backend
+                    .ewma
+                    .observe(penalty_us, now_ms, settings.ewma_decay);
                 ticket.failure(&settings.breaker, now_ms);
                 let eligible = !last
                     && matches!(status.as_u16(), 502..=504)
@@ -389,6 +463,9 @@ pub(crate) async fn handle(
                 } else {
                     Outcome::Reset
                 });
+                backend
+                    .ewma
+                    .observe(penalty_us, now_ms, settings.ewma_decay);
                 ticket.failure(&settings.breaker, now_ms);
                 warn!(upstream = backend.url, attempt = attempt + 1, error = %error_chain(&error), "upstream request failed");
                 if connect {
@@ -401,6 +478,9 @@ pub(crate) async fn handle(
             }
             None => {
                 backend.metrics.record(Outcome::Timeout);
+                backend
+                    .ewma
+                    .observe(penalty_us, now_ms, settings.ewma_decay);
                 ticket.failure(&settings.breaker, now_ms);
                 warn!(
                     upstream = backend.url,
@@ -538,7 +618,7 @@ fn build_attempt(
 
 fn forward(
     mut ex: Exchange,
-    mut response: Response<Incoming>,
+    mut response: Response<ProxyBody>,
     downstream_upgrade: Option<OnUpgrade>,
 ) -> Response<ProxyBody> {
     ex.status = response.status().as_u16();
@@ -575,18 +655,318 @@ fn forward(
     parts
         .headers
         .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
-    let body = body.map_err(BoxError::from);
     Response::from_parts(parts, GuardedBody::new(body, ex).boxed_unsync())
 }
 
+struct HedgeLeg<'a> {
+    leg_index: u32,
+    member: usize,
+    backend: &'a Backend,
+    ticket: Option<Ticket>,
+    active: bool,
+    sent: Instant,
+    future: Pin<Box<time::Timeout<ResponseFuture>>>,
+}
+
+impl Drop for HedgeLeg<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.backend.breaker.release(ticket);
+        }
+        if self.active {
+            self.active = false;
+            self.backend.active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn secure_hedge(pool: &Pool, tried: &[usize], now_ms: u64) -> Option<Selection> {
+    let selection = pool.select(tried, now_ms)?;
+    if pool
+        .state
+        .retry_budget
+        .try_withdraw(&pool.settings.retry, now_ms)
+    {
+        pool.state.metrics.hedges.fetch_add(1, Ordering::Relaxed);
+        Some(selection)
+    } else {
+        pool.state
+            .metrics
+            .hedge_budget_exhausted
+            .fetch_add(1, Ordering::Relaxed);
+        pool.members[selection.index]
+            .backend
+            .breaker
+            .release(selection.ticket);
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_hedged(
+    mut ex: Exchange,
+    route_index: usize,
+    headers: &mut HeaderMap,
+    method: &Method,
+    path_and_query: &PathAndQuery,
+    version: Version,
+    preserve_host: bool,
+    outbound: &mut Outbound,
+    timeout: Duration,
+    max_retry_attempts: u32,
+) -> Response<ProxyBody> {
+    let snap = ex.snapshot.clone();
+    let pool = &snap.routes[route_index].pool;
+    let settings = &pool.settings;
+    let max_hedge = settings.hedging.max_attempts;
+    let hedge_delay = pool.effective_hedge_delay();
+
+    let mut tried: SmallVec<[usize; 4]> = SmallVec::new();
+    let Some(first) = pool.select(&tried, snap.clock.now_ms()) else {
+        pool.state
+            .metrics
+            .no_healthy_backend
+            .fetch_add(1, Ordering::Relaxed);
+        snap.metrics.reject(Reject::NoHealthyBackend);
+        return ex.local(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no healthy upstream\n",
+            Some(1),
+        );
+    };
+
+    let mut legs: SmallVec<[HedgeLeg<'_>; 4]> = SmallVec::new();
+    let spawn_leg = |leg_index: u32,
+                     selection: Selection,
+                     tried: &mut SmallVec<[usize; 4]>,
+                     headers: &mut HeaderMap,
+                     outbound: &mut Outbound| {
+        let member = selection.index;
+        let backend = &pool.members[member].backend;
+        tried.push(member);
+        backend.active.fetch_add(1, Ordering::Relaxed);
+        let req = build_attempt(
+            headers,
+            method,
+            backend,
+            path_and_query,
+            version,
+            preserve_host,
+            outbound.next_body(),
+            false,
+        );
+        HedgeLeg {
+            leg_index,
+            member,
+            backend,
+            ticket: Some(selection.ticket),
+            active: true,
+            sent: Instant::now(),
+            future: Box::pin(time::timeout(timeout, pool.client.request(req))),
+        }
+    };
+
+    legs.push(spawn_leg(0, first, &mut tried, headers, outbound));
+    let mut legs_launched: u32 = 1;
+    let mut retries_used: u32 = 0;
+    let mut next_hedge_at = time::Instant::now() + hedge_delay;
+    let mut last_error_response: Option<(usize, Duration, Response<ProxyBody>)> = None;
+    let mut failure: Option<(usize, Duration, StatusCode, &'static str)> = None;
+
+    while !legs.is_empty() {
+        let can_hedge = legs_launched < max_hedge;
+        let poll_legs = std::future::poll_fn(|cx: &mut Context<'_>| {
+            for (idx, leg) in legs.iter_mut().enumerate() {
+                if let Poll::Ready(result) = leg.future.as_mut().poll(cx) {
+                    return Poll::Ready((idx, result));
+                }
+            }
+            Poll::Pending
+        });
+
+        let completed = if can_hedge {
+            tokio::select! {
+                biased;
+                res = poll_legs => Some(res),
+                _ = time::sleep_until(next_hedge_at) => None,
+            }
+        } else {
+            Some(poll_legs.await)
+        };
+
+        let Some((idx, result)) = completed else {
+            if let Some(selection) = secure_hedge(pool, &tried, snap.clock.now_ms()) {
+                legs.push(spawn_leg(
+                    legs_launched,
+                    selection,
+                    &mut tried,
+                    headers,
+                    outbound,
+                ));
+                legs_launched += 1;
+            }
+            next_hedge_at = time::Instant::now() + hedge_delay;
+            continue;
+        };
+
+        let mut leg = legs.swap_remove(idx);
+        leg.active = false;
+        leg.backend.active.fetch_sub(1, Ordering::Relaxed);
+        let ticket = leg.ticket.take().expect("leg holds its ticket");
+        let elapsed = leg.sent.elapsed();
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let penalty_us = elapsed_us.max((timeout.as_micros() as u64) / 2);
+        leg.backend.metrics.response_time.observe(elapsed);
+        let now_ms = snap.clock.now_ms();
+
+        let retry_reason = match result {
+            Ok(Ok(response)) => {
+                let status = response.status();
+                if !status.is_server_error() {
+                    leg.backend.metrics.record(Outcome::Success);
+                    leg.backend
+                        .ewma
+                        .observe(elapsed_us, now_ms, settings.ewma_decay);
+                    leg.backend.breaker.on_success(ticket, &settings.breaker);
+                    if leg.leg_index > 0 {
+                        pool.state
+                            .metrics
+                            .hedge_wins
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    ex.upstream = Some(leg.member);
+                    ex.attempts = legs_launched + retries_used;
+                    ex.upstream_time = Some(elapsed);
+                    drop(legs);
+                    return forward(ex, response, None);
+                }
+                leg.backend.metrics.record(Outcome::Http5xx);
+                leg.backend
+                    .ewma
+                    .observe(penalty_us, now_ms, settings.ewma_decay);
+                leg.backend
+                    .breaker
+                    .on_failure(ticket, &settings.breaker, now_ms);
+                last_error_response = Some((leg.member, elapsed, response));
+                if matches!(status.as_u16(), 502..=504)
+                    && settings.retry.on.contains(RetryOn::GatewayError)
+                {
+                    Some(RetryReason::GatewayError)
+                } else {
+                    None
+                }
+            }
+            Ok(Err(error)) => {
+                let connect = error.is_connect();
+                leg.backend.metrics.record(if connect {
+                    Outcome::ConnectError
+                } else {
+                    Outcome::Reset
+                });
+                leg.backend
+                    .ewma
+                    .observe(penalty_us, now_ms, settings.ewma_decay);
+                leg.backend
+                    .breaker
+                    .on_failure(ticket, &settings.breaker, now_ms);
+                warn!(
+                    upstream = leg.backend.url,
+                    attempt = leg.leg_index + 1,
+                    error = %error_chain(&error),
+                    "hedged upstream request failed"
+                );
+                if connect {
+                    failure = Some((
+                        leg.member,
+                        elapsed,
+                        StatusCode::BAD_GATEWAY,
+                        "upstream connect failed\n",
+                    ));
+                    settings
+                        .retry
+                        .on
+                        .contains(RetryOn::ConnectFailure)
+                        .then_some(RetryReason::ConnectFailure)
+                } else {
+                    failure = Some((
+                        leg.member,
+                        elapsed,
+                        StatusCode::BAD_GATEWAY,
+                        "upstream request failed\n",
+                    ));
+                    settings
+                        .retry
+                        .on
+                        .contains(RetryOn::Reset)
+                        .then_some(RetryReason::Reset)
+                }
+            }
+            Err(_) => {
+                leg.backend.metrics.record(Outcome::Timeout);
+                leg.backend
+                    .ewma
+                    .observe(penalty_us, now_ms, settings.ewma_decay);
+                leg.backend
+                    .breaker
+                    .on_failure(ticket, &settings.breaker, now_ms);
+                failure = Some((
+                    leg.member,
+                    elapsed,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream timeout\n",
+                ));
+                settings
+                    .retry
+                    .on
+                    .contains(RetryOn::Timeout)
+                    .then_some(RetryReason::Timeout)
+            }
+        };
+
+        if legs.is_empty()
+            && retries_used + 1 < max_retry_attempts
+            && let Some(reason) = retry_reason
+            && let Some(selection) = secure_retry(pool, &tried, now_ms, reason)
+        {
+            retries_used += 1;
+            legs.push(spawn_leg(
+                legs_launched + retries_used - 1,
+                selection,
+                &mut tried,
+                headers,
+                outbound,
+            ));
+        }
+    }
+
+    ex.attempts = legs_launched + retries_used;
+    if let Some((member, elapsed, response)) = last_error_response {
+        ex.upstream = Some(member);
+        ex.upstream_time = Some(elapsed);
+        return forward(ex, response, None);
+    }
+    let (status, message) = match failure {
+        Some((member, elapsed, status, msg)) => {
+            ex.upstream = Some(member);
+            ex.upstream_time = Some(elapsed);
+            (status, msg)
+        }
+        None => (StatusCode::SERVICE_UNAVAILABLE, "no healthy upstream\n"),
+    };
+    ex.local(status, message, None)
+}
+
 fn content_length(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let mut parsed: Option<u64> = None;
+    for value in headers.get_all(CONTENT_LENGTH) {
+        let len: u64 = value.to_str().ok()?.trim().parse().ok()?;
+        match parsed {
+            Some(prev) if prev != len => return None,
+            None => parsed = Some(len),
+            _ => {}
+        }
+    }
+    parsed
 }
 
 /// The host a request is addressed to, without a port: the URI authority for HTTP/2 and
@@ -645,6 +1025,14 @@ impl Outbound {
     fn replayable(&self) -> bool {
         !matches!(self, Self::Streaming(..))
     }
+
+    fn shadow_body(&self, max_bytes: usize) -> Option<Bytes> {
+        match self {
+            Self::Empty => Some(Bytes::new()),
+            Self::Buffered(bytes) if bytes.len() <= max_bytes => Some(bytes.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Resolves a breaker admission exactly once; if the request is abandoned first, a half-open
@@ -698,6 +1086,7 @@ struct Exchange {
     bytes: u64,
     error: Option<&'static str>,
     pool_permit: Option<OwnedSemaphorePermit>,
+    shadow_tx: Option<tokio::sync::oneshot::Sender<PrimaryOutcome>>,
 }
 
 impl Exchange {
@@ -729,6 +1118,7 @@ impl Exchange {
             bytes: 0,
             error: None,
             pool_permit: None,
+            shadow_tx: None,
         }
     }
 
@@ -766,6 +1156,14 @@ impl BodyObserver for Exchange {
 impl Drop for Exchange {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
+        if let Some(tx) = self.shadow_tx.take()
+            && self.status != CLIENT_CLOSED
+        {
+            let _ = tx.send(PrimaryOutcome {
+                status: self.status,
+                latency_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            });
+        }
         let snap = &*self.snapshot;
         if self.admitted {
             snap.metrics.release();
@@ -830,6 +1228,10 @@ mod tests {
         assert_eq!(content_length(&headers), None);
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("42"));
         assert_eq!(content_length(&headers), Some(42));
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("42"));
+        assert_eq!(content_length(&headers), Some(42));
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("99"));
+        assert_eq!(content_length(&headers), None);
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("nope"));
         assert_eq!(content_length(&headers), None);
     }

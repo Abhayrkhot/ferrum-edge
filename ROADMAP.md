@@ -46,4 +46,4 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Direct, bare-hyper, nginx and pooling-ablation baselines
 - [x] Automated median and range report ([bench/summarize.py](bench/summarize.py))
 - [x] CPU per request, memory, flamegraph (`profiling` feature) and connection counts
-- [ ] Custom upstream connection pool driven from the request task (next throughput lever)
+- [x] Custom upstream connection pool driven from the request task (next throughput lever)

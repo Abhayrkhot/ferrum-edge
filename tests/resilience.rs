@@ -554,3 +554,131 @@ async fn a_single_backend_keeps_its_own_error_response_and_retry_budget() {
         0.0
     );
 }
+
+#[tokio::test]
+async fn peak_ewma_routes_around_a_slow_backend() {
+    let (slow, slow_hits) = named_backend("slow", Duration::from_millis(120)).await;
+    let (fast, fast_hits) = named_backend("fast", Duration::ZERO).await;
+    let proxy = TestProxy::start(&format!(
+        "load_balancing = 'peak_ewma'\newma_decay_ms = 5000\nhealth_checks = false\n{}",
+        backends(&[&slow.url, &fast.url])
+    ))
+    .await;
+    for _ in 0..30 {
+        assert_eq!(proxy.get("/ewma").await.0, StatusCode::OK);
+    }
+    let fast_count = fast_hits.load(Ordering::Relaxed);
+    let slow_count = slow_hits.load(Ordering::Relaxed);
+    assert!(
+        fast_count > slow_count * 3,
+        "peak_ewma should strongly prefer fast backend: fast={fast_count} slow={slow_count}"
+    );
+}
+
+#[tokio::test]
+async fn hedged_requests_beat_slow_tail_and_cancel_losers() {
+    let (slow, slow_hits) = named_backend("slow", Duration::from_millis(350)).await;
+    let (fast, fast_hits) = named_backend("fast", Duration::ZERO).await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+load_balancing = "round_robin"
+health_checks = false
+passive_failure_threshold = 0
+[retry]
+attempts = 2
+budget_ratio = 1.0
+budget_min_per_second = 100
+[hedging]
+enabled = true
+delay_ms = 20
+max_attempts = 2
+{}
+"#,
+        backends(&[&slow.url, &fast.url])
+    ))
+    .await;
+
+    for _ in 0..6 {
+        let started = std::time::Instant::now();
+        let (status, body) = proxy.get("/hedged").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "fast");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "hedging should avoid waiting 350ms on slow backend"
+        );
+    }
+
+    assert!(slow_hits.load(Ordering::Relaxed) >= 1);
+    assert_eq!(fast_hits.load(Ordering::Relaxed), 6);
+    let metrics = proxy.metrics().await;
+    assert!(
+        metric(&metrics, "ferrum_pool_hedges_total{pool=\"default\"}") >= 1.0,
+        "hedges expected:\n{metrics}"
+    );
+    assert!(
+        metric(&metrics, "ferrum_pool_hedge_wins_total{pool=\"default\"}") >= 1.0,
+        "hedge wins expected:\n{metrics}"
+    );
+    assert!(
+        eventually(Duration::from_secs(2), || async {
+            let m = proxy.metrics().await;
+            let slow_active = metric(
+                &m,
+                &format!(
+                    "ferrum_backend_active_requests{{pool=\"default\",backend=\"{}\"}}",
+                    slow.url
+                ),
+            );
+            let fast_active = metric(
+                &m,
+                &format!(
+                    "ferrum_backend_active_requests{{pool=\"default\",backend=\"{}\"}}",
+                    fast.url
+                ),
+            );
+            slow_active == 0.0 && fast_active == 0.0
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn hedged_requests_do_not_fire_for_non_idempotent_methods() {
+    let (slow, _) = named_backend("slow", Duration::from_millis(80)).await;
+    let (fast, fast_hits) = named_backend("fast", Duration::ZERO).await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+load_balancing = "round_robin"
+health_checks = false
+passive_failure_threshold = 0
+[retry]
+budget_ratio = 1.0
+budget_min_per_second = 100
+[hedging]
+enabled = true
+delay_ms = 10
+max_attempts = 2
+{}
+"#,
+        backends(&[&slow.url, &fast.url])
+    ))
+    .await;
+
+    let response = proxy
+        .client
+        .request(
+            Request::post(format!("{}/submit", proxy.url))
+                .body(full("payload"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let metrics = proxy.metrics().await;
+    assert_eq!(
+        metric(&metrics, "ferrum_pool_hedges_total{pool=\"default\"}"),
+        0.0
+    );
+    assert_eq!(fast_hits.load(Ordering::Relaxed), 0);
+}

@@ -259,3 +259,126 @@ pool = "weighted"
     assert_eq!(rr, ["a", "b", "a", "b"]);
     assert_eq!(weighted, ["a", "a", "a", "b"]);
 }
+
+#[tokio::test]
+async fn shadow_mirrors_traffic_and_auto_halts_on_canary_drift() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (primary, _) = named_backend("primary", Duration::ZERO).await;
+    let shadow_hits = Arc::new(AtomicUsize::new(0));
+    let shadow_headers_seen = Arc::new(AtomicUsize::new(0));
+    let hits_ref = shadow_hits.clone();
+    let hdr_ref = shadow_headers_seen.clone();
+    let canary = server(move |req: Request<Incoming>| {
+        let hits_ref = hits_ref.clone();
+        let hdr_ref = hdr_ref.clone();
+        async move {
+            if req.uri().path() == "/health" {
+                return text(StatusCode::OK, "ok");
+            }
+            hits_ref.fetch_add(1, Ordering::Relaxed);
+            if req
+                .headers()
+                .get("x-ferrum-shadow")
+                .and_then(|v| v.to_str().ok())
+                == Some("true")
+            {
+                hdr_ref.fetch_add(1, Ordering::Relaxed);
+            }
+            text(StatusCode::INTERNAL_SERVER_ERROR, "canary regression")
+        }
+    })
+    .await;
+
+    let proxy = TestProxy::start(&format!(
+        r#"
+health_checks = false
+passive_failure_threshold = 0
+[[pools]]
+name = "prod"
+backends = [{{ url = "{prod}" }}]
+[[pools]]
+name = "canary"
+backends = [{{ url = "{canary}" }}]
+[[routes]]
+name = "api"
+pool = "prod"
+[routes.shadow]
+pool = "canary"
+sample_rate = 1.0
+auto_halt_min_samples = 4
+auto_halt_5xx_delta = 0.25
+"#,
+        prod = primary.url,
+        canary = canary.url,
+    ))
+    .await;
+
+    // POST is not mirrored by default (safe against write side effects).
+    let post = proxy
+        .client
+        .request(
+            Request::post(format!("{}/write", proxy.url))
+                .body(full("x"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(shadow_hits.load(Ordering::Relaxed), 0);
+
+    // Send enough GETs to trip the autonomous canary gatekeeper.
+    for _ in 0..8 {
+        assert_eq!(proxy.get("/read").await, (StatusCode::OK, "primary".into()));
+    }
+    assert!(
+        eventually(Duration::from_secs(2), || async {
+            metric(
+                &proxy.metrics().await,
+                "ferrum_shadow_halted{route=\"api\"}",
+            ) == 1.0
+        })
+        .await
+    );
+    assert!(shadow_headers_seen.load(Ordering::Relaxed) >= 4);
+
+    let hits_at_halt = shadow_hits.load(Ordering::Relaxed);
+    for _ in 0..5 {
+        assert_eq!(
+            proxy.get("/after-halt").await,
+            (StatusCode::OK, "primary".into())
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        shadow_hits.load(Ordering::Relaxed),
+        hits_at_halt,
+        "halted gatekeeper stops sending shadow traffic"
+    );
+
+    let (_, status_json) = proxy.admin_get("/_proxy/status").await;
+    let status: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(status["routes"][0]["shadow"]["halted"], true);
+
+    // Reset via admin endpoint re-enables mirroring.
+    let reset_resp = proxy
+        .client
+        .request(
+            Request::post(format!("{}/_proxy/shadow/api/reset", proxy.admin))
+                .body(empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+    assert_eq!(
+        metric(
+            &proxy.metrics().await,
+            "ferrum_shadow_halted{route=\"api\"}"
+        ),
+        0.0
+    );
+}

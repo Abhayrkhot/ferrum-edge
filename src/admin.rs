@@ -42,6 +42,34 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
                 json!({ "error": error.to_string(), "generation": shared.generation() }),
             ),
         },
+        (&Method::POST, path)
+            if path == "/_proxy/shadow/reset"
+                || path.starts_with("/_proxy/shadow/") && path.ends_with("/reset") =>
+        {
+            let target = path
+                .strip_prefix("/_proxy/shadow/")
+                .and_then(|rest| rest.strip_suffix("/reset"))
+                .filter(|name| !name.is_empty());
+            let snapshot = shared.snapshot.load();
+            let mut reset_routes = Vec::new();
+            for route in &snapshot.routes {
+                if let Some(shadow) = &route.shadow
+                    && target.is_none_or(|name| name == &*route.name)
+                {
+                    shadow.state.reset();
+                    reset_routes.push(route.name.as_ref());
+                }
+            }
+            if let Some(name) = target
+                && reset_routes.is_empty()
+            {
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("shadow route {name} not found") }),
+                );
+            }
+            json_response(StatusCode::OK, json!({ "reset": reset_routes }))
+        }
         _ => text(StatusCode::NOT_FOUND, "not found\n"),
     }
 }
@@ -81,6 +109,7 @@ fn status(shared: &Shared) -> serde_json::Value {
                         "available": backend.is_available(now_ms, &pool.settings),
                         "breaker": format!("{:?}", backend.breaker.state(now_ms)).to_lowercase(),
                         "active_requests": backend.active.load(Ordering::Relaxed),
+                        "ewma_ms": backend.ewma.predict_us(now_ms, pool.settings.ewma_decay) as f64 / 1e3,
                         "requests": backend.metrics.total(),
                         "failures": backend.metrics.failures(),
                     })
@@ -96,7 +125,23 @@ fn status(shared: &Shared) -> serde_json::Value {
     let routes: Vec<_> = snapshot
         .routes
         .iter()
-        .map(|route| json!({ "name": &*route.name, "pool": &*route.pool.name }))
+        .map(|route| {
+            let mut entry = json!({ "name": &*route.name, "pool": &*route.pool.name });
+            if let Some(shadow) = &route.shadow {
+                entry["shadow"] = json!({
+                    "pool": &*shadow.pool.name,
+                    "sample_rate": shadow.spec.sample_rate,
+                    "halted": shadow.state.is_halted(),
+                    "halt_reason": shadow.state.halt_reason(),
+                    "comparisons": shadow.state.comparisons.load(Ordering::Relaxed),
+                    "status_mismatches": shadow.state.status_mismatches.load(Ordering::Relaxed),
+                    "shadow_5xx": shadow.state.shadow_5xx.load(Ordering::Relaxed),
+                    "primary_5xx": shadow.state.primary_5xx.load(Ordering::Relaxed),
+                    "drift_score": shadow.state.drift_score(),
+                });
+            }
+            entry
+        })
         .collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -346,6 +391,29 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
     );
     pool_counter(
         &mut out,
+        "ferrum_pool_hedges_total",
+        "Speculative hedged legs launched.",
+        &|pool| pool.state.metrics.hedges.load(Ordering::Relaxed),
+    );
+    pool_counter(
+        &mut out,
+        "ferrum_pool_hedge_wins_total",
+        "Requests where a hedged leg beat the original attempt.",
+        &|pool| pool.state.metrics.hedge_wins.load(Ordering::Relaxed),
+    );
+    pool_counter(
+        &mut out,
+        "ferrum_pool_hedge_budget_exhausted_total",
+        "Hedged legs skipped because the retry/hedge budget was spent.",
+        &|pool| {
+            pool.state
+                .metrics
+                .hedge_budget_exhausted
+                .load(Ordering::Relaxed)
+        },
+    );
+    pool_counter(
+        &mut out,
         "ferrum_pool_no_healthy_backend_total",
         "Requests that found no available backend.",
         &|pool| {
@@ -448,6 +516,104 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         "Configured weight.",
         &|_, member| u64::from(member.weight),
     );
+    family(
+        &mut out,
+        "ferrum_backend_ewma_seconds",
+        "gauge",
+        "Peak-EWMA latency estimate in seconds.",
+    );
+    for pool in &snapshot.pools {
+        for member in &pool.members {
+            let secs = member
+                .backend
+                .ewma
+                .predict_us(now_ms, pool.settings.ewma_decay) as f64
+                / 1e6;
+            let _ = writeln!(
+                out,
+                "ferrum_backend_ewma_seconds{{pool=\"{}\",backend=\"{}\"}} {secs:.6}",
+                escape_label(&pool.name),
+                escape_label(member.backend.url),
+            );
+        }
+    }
+    family(
+        &mut out,
+        "ferrum_shadow_requests_total",
+        "counter",
+        "Mirrored shadow requests by route, pool and outcome.",
+    );
+    for route in &snapshot.routes {
+        if let Some(shadow) = &route.shadow {
+            let rname = escape_label(&route.name);
+            let pname = escape_label(&shadow.pool.name);
+            for (result, count) in [
+                ("ok", shadow.state.sent_ok.load(Ordering::Relaxed)),
+                ("error", shadow.state.sent_error.load(Ordering::Relaxed)),
+                ("timeout", shadow.state.sent_timeout.load(Ordering::Relaxed)),
+                ("dropped", shadow.state.dropped.load(Ordering::Relaxed)),
+                (
+                    "halted",
+                    shadow.state.halted_skipped.load(Ordering::Relaxed),
+                ),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "ferrum_shadow_requests_total{{route=\"{rname}\",pool=\"{pname}\",result=\"{result}\"}} {count}",
+                );
+            }
+        }
+    }
+    family(
+        &mut out,
+        "ferrum_shadow_drift_total",
+        "counter",
+        "Observed primary vs shadow comparison drifts by route and kind.",
+    );
+    for route in &snapshot.routes {
+        if let Some(shadow) = &route.shadow {
+            let rname = escape_label(&route.name);
+            for (kind, count) in [
+                (
+                    "status_code",
+                    shadow.state.status_mismatches.load(Ordering::Relaxed),
+                ),
+                (
+                    "status_class",
+                    shadow.state.status_class_mismatches.load(Ordering::Relaxed),
+                ),
+                (
+                    "shadow_5xx",
+                    shadow.state.shadow_5xx.load(Ordering::Relaxed),
+                ),
+                (
+                    "latency_spike",
+                    shadow.state.latency_spikes.load(Ordering::Relaxed),
+                ),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "ferrum_shadow_drift_total{{route=\"{rname}\",kind=\"{kind}\"}} {count}",
+                );
+            }
+        }
+    }
+    family(
+        &mut out,
+        "ferrum_shadow_halted",
+        "gauge",
+        "1 when the route's autonomous canary gatekeeper has halted shadow mirroring.",
+    );
+    for route in &snapshot.routes {
+        if let Some(shadow) = &route.shadow {
+            let _ = writeln!(
+                out,
+                "ferrum_shadow_halted{{route=\"{}\"}} {}",
+                escape_label(&route.name),
+                u8::from(shadow.state.is_halted()),
+            );
+        }
+    }
     family(
         &mut out,
         "ferrum_backend_requests_total",

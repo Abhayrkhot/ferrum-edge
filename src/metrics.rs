@@ -20,7 +20,7 @@ const SHARDS: usize = 16;
 #[derive(Default)]
 struct Padded<T>(T);
 
-fn shard() -> usize {
+pub(crate) fn shard() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -115,6 +115,34 @@ impl Histogram {
         let _ = writeln!(out, "{name}_sum{braces} {sum}");
         let _ = writeln!(out, "{name}_count{braces} {count}");
     }
+
+    /// Estimates the `q`-th quantile in microseconds from bucket counts, or `None` if empty.
+    pub fn quantile_us(&self, q: f64) -> Option<u64> {
+        let mut counts = [0u64; BUCKETS + 1];
+        let mut total = 0u64;
+        for (idx, slot) in counts.iter_mut().enumerate() {
+            let v = self.0.get(idx);
+            *slot = v;
+            total += v;
+        }
+        if total == 0 {
+            return None;
+        }
+        let target = ((total as f64) * q).ceil().max(1.0) as u64;
+        let mut cumulative = 0u64;
+        for (idx, &count) in counts.iter().enumerate() {
+            cumulative += count;
+            if cumulative >= target {
+                return Some(
+                    LATENCY_BOUNDS_US
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(LATENCY_BOUNDS_US[BUCKETS - 1]),
+                );
+            }
+        }
+        Some(LATENCY_BOUNDS_US[BUCKETS - 1])
+    }
 }
 
 /// Responses by status class (1xx to 5xx).
@@ -155,11 +183,14 @@ impl RetryReason {
     ];
 }
 
-/// Pool counters only move on failures, so plain atomics are enough.
+/// Pool counters only move on failures/hedges, so plain atomics are enough.
 #[derive(Default)]
 pub(crate) struct PoolMetrics {
     pub retries: [AtomicU64; 4],
     pub retry_budget_exhausted: AtomicU64,
+    pub hedges: AtomicU64,
+    pub hedge_wins: AtomicU64,
+    pub hedge_budget_exhausted: AtomicU64,
     pub no_healthy_backend: AtomicU64,
     pub queue_full: AtomicU64,
     pub queue_timeout: AtomicU64,
@@ -396,5 +427,20 @@ mod tests {
     #[test]
     fn label_values_are_escaped() {
         assert_eq!(escape_label("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+    }
+
+    #[test]
+    fn histogram_quantile_estimates_percentiles() {
+        let histogram = Histogram::default();
+        assert_eq!(histogram.quantile_us(0.95), None);
+        for _ in 0..95 {
+            histogram.observe(Duration::from_millis(2));
+        }
+        for _ in 0..5 {
+            histogram.observe(Duration::from_millis(80));
+        }
+        assert_eq!(histogram.quantile_us(0.50), Some(2_500));
+        assert_eq!(histogram.quantile_us(0.95), Some(2_500));
+        assert_eq!(histogram.quantile_us(0.99), Some(100_000));
     }
 }
