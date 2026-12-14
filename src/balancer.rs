@@ -227,6 +227,7 @@ mod tests {
                 })
                 .collect(),
             settings: spec.settings.clone(),
+            discovery: None,
             client: build_client(&spec.settings.transport, false, &[]).unwrap(),
             tls_fingerprint: Default::default(),
             state: Arc::new(PoolState::default()),

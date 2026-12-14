@@ -4,6 +4,22 @@
 
 ### Added
 
+- HTTP/3 downstream listener over QUIC (`quinn` + `h3` + `h3-quinn`) sharing the full data-plane
+  pipeline, advertising `Alt-Svc: h3` on TLS TCP responses, with hot-reloadable QUIC certificates.
+- WebSocket over HTTP/2 (`RFC 8441` Extended `CONNECT` via `enable_connect_protocol`), bridging H2
+  tunnels seamlessly to HTTP/1.1 (`101`) or HTTP/2 (`200`) backends.
+- Dynamic DNS service discovery (`hickory-resolver`) for `A`, `AAAA`, and `RFC 2782 SRV` records with
+  TTL clamping, static fallback, and state-preserving atomic pool updates.
+- Full gRPC status awareness (headers-only & HTTP/2 trailing `grpc-status` inspection,
+  `ferrum_grpc_responses_total`, passive breaker feedback, and `RetryOn::GrpcUnavailable`) plus
+  a non-blocking batched OTLP/HTTP JSON trace exporter (`[telemetry]`).
+- Edge L7 security and transport features: HAProxy PROXY protocol v1/v2 parser, global/route
+  IP/CIDR ACLs (`ipnet`), route-level JWT verification (`HS*`/`RS*`/`ES*`) with `claims_to_headers`,
+  CORS preflight & response policies, request/response header transforms, and constant-time Bearer
+  auth for the admin API.
+- Streaming response compression (`zstd`, `br`, `gzip` with `Accept-Encoding` `q=` negotiation) and a
+  16-shard byte-bounded canonical HTTP response cache (`Cache-Control`, `Vary`, `ETag` `304`, and
+  `POST /_proxy/cache/purge`).
 - Custom direct-drive upstream connection pool (`hyper::client::conn::{http1, http2}`) with a
   16-way thread-sharded HTTP/1.1 LIFO idle ring, `ArcSwapOption` HTTP/2 multiplexing and
   `protocol = "adaptive"` (TLS ALPN negotiation with automatic HTTP/1.1 fallback for upgrades).

@@ -166,7 +166,11 @@ latency. nginx's `least_conn` ran without a shared `zone`, so it is not compared
 * Custom direct-drive upstream connection pool built on `hyper::client::conn::{http1, http2}`:
   16-way thread-sharded LIFO idle HTTP/1.1 ring, lock-free `ArcSwapOption` HTTP/2 multiplexing,
   and `protocol = "adaptive"` (ALPN `h2`/`http/1.1` negotiation over TLS, automatic HTTP/1.1 for upgrades)
-* HTTP/1.1 and HTTP/2 downstream (h2c and TLS with ALPN) and upstream (h2c, TLS and adaptive)
+* HTTP/1.1, HTTP/2 (h2c and ALPN TLS) and HTTP/3 over QUIC (`quinn` + `h3`) downstream, with
+  WebSocket over HTTP/1.1 and HTTP/2 (`RFC 8441` Extended `CONNECT`) bridging
+* Dynamic DNS A/AAAA/SRV service discovery, full gRPC trailer inspection (`grpc_unavailable`
+  retries), non-blocking OTLP/HTTP trace span export, streaming `zstd`/`br`/`gzip` compression,
+  16-shard byte-bounded HTTP cache, PROXY protocol v1/v2, IP/CIDR ACLs, JWT auth, CORS and header rules
 * rustls everywhere: downstream TLS with certificate reload and optional client-cert auth,
   HTTPS upstreams with custom CAs and mutual TLS (including rotated upstream cert reload)
 * WebSocket-style protocol upgrades, streaming bodies with backpressure, client disconnects
@@ -259,7 +263,12 @@ src/
   trace.rs      W3C trace context        accesslog.rs  access-log writer
   metrics.rs    sharded counters         admin.rs      admin endpoints
   shadow.rs     canary traffic mirroring and autonomous drift gatekeeper
-  tls.rs, client.rs, upgrade.rs, body.rs
+  Metrics, telemetry (`otel.rs`), gRPC awareness, admin plane
+  security.rs   IP/CIDR ACLs, JWT verification, CORS, header rules
+  proxy_proto.rs PROXY protocol v1/v2 parser
+  discovery.rs  Dynamic DNS A/AAAA/SRV service discovery
+  compress.rs   Streaming gzip/brotli/zstd encoder   cache.rs   16-shard HTTP cache
+  h3.rs         HTTP/3 over QUIC listener            tls.rs, client.rs, upgrade.rs, body.rs
 bench/          benchmark scripts, tools and raw results
 deploy/         Kubernetes and Prometheus examples
 ```

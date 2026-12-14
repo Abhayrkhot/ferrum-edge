@@ -13,20 +13,27 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
-    task::{Context, Poll},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
-    header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE},
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+    header::{
+        ALT_SVC, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE,
+        WWW_AUTHENTICATE,
+    },
     uri::{self, PathAndQuery},
 };
-use http_body::Body as _;
+use http_body::Frame;
 use http_body_util::{BodyExt, Limited};
 use hyper::{body::Incoming, upgrade::OnUpgrade};
+use pin_project_lite::pin_project;
 use smallvec::SmallVec;
 use tokio::{sync::OwnedSemaphorePermit, time};
 use tracing::warn;
@@ -39,14 +46,18 @@ use crate::{
         empty, full,
     },
     breaker::{Breaker, Ticket},
+    cache::{self, CacheKey, RequestCacheMode, ResponseCache, TeeCacheBody},
     client::ResponseFuture,
+    compress,
     config::{BreakerSettings, RetryOn, UpstreamProtocol},
     headers::{self, X_REQUEST_ID},
     limits::Shed,
-    metrics::{Outcome, Reject, RetryReason},
+    metrics::{CacheOutcome, Outcome, Reject, RetryReason},
+    otel::{self, SpanRecord},
     ratelimit::Decision,
     retry,
     runtime::{Backend, Pool, Snapshot},
+    security,
     shadow::{self, MirroredRequest, PrimaryOutcome},
     trace::{TRACEPARENT, TraceContext},
     upgrade,
@@ -79,9 +90,38 @@ pub(crate) async fn handle(
     conn: Arc<ConnInfo>,
     mut req: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    let needs_upgrade = (req.version() == Version::HTTP_11
+        && headers::wants_upgrade(req.headers()))
+        || (req.version() == Version::HTTP_2
+            && *req.method() == Method::CONNECT
+            && req.extensions().get::<hyper::ext::Protocol>().is_some());
+    let downstream_upgrade = needs_upgrade.then(|| hyper::upgrade::on(&mut req));
+    handle_inner(snapshot, conn, req, downstream_upgrade).await
+}
+
+pub(crate) async fn handle_h3(
+    snapshot: Arc<Snapshot>,
+    conn: Arc<ConnInfo>,
+    req: Request<crate::h3::H3ReqBody>,
+) -> Response<ProxyBody> {
+    handle_inner(snapshot, conn, req, None).await
+}
+
+async fn handle_inner<B>(
+    snapshot: Arc<Snapshot>,
+    conn: Arc<ConnInfo>,
+    mut req: Request<B>,
+    mut downstream_upgrade: Option<OnUpgrade>,
+) -> Response<ProxyBody>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError> + Send + Sync,
+{
     let mut ex = Exchange::new(snapshot, &conn, &req);
     let snap = &*ex.snapshot;
     let metrics = &*snap.metrics;
+    let downstream_version = req.version();
+    let downstream_tls = conn.tls;
 
     if !metrics.try_admit(snap.global.max_concurrent_requests) {
         metrics.reject(Reject::GlobalOverload);
@@ -93,6 +133,18 @@ pub(crate) async fn handle(
     }
     ex.admitted = true;
 
+    let client_ip = headers::client_ip(
+        req.headers(),
+        conn.peer.ip(),
+        snap.global.trust_forwarded_headers,
+    );
+    ex.client = client_ip;
+
+    if !security::ip_allowed(client_ip, &snap.global.ip_allow, &snap.global.ip_deny) {
+        metrics.reject(Reject::Forbidden);
+        return ex.local(StatusCode::FORBIDDEN, "forbidden\n", None);
+    }
+
     let route_index = snap.route_index(request_host(&req), req.uri().path(), req.headers());
     let Some(route_index) = route_index else {
         metrics.reject(Reject::NoRoute);
@@ -102,13 +154,59 @@ pub(crate) async fn handle(
     let route = &*snap.routes[route_index];
     let pool: &Pool = &route.pool;
 
-    if let Some(limiter) = &route.rate_limit {
-        let client = headers::client_ip(
-            req.headers(),
-            conn.peer.ip(),
-            snap.global.trust_forwarded_headers,
+    if !security::ip_allowed(client_ip, &route.ip_allow, &route.ip_deny) {
+        metrics.reject(Reject::Forbidden);
+        return ex.local(StatusCode::FORBIDDEN, "forbidden\n", None);
+    }
+
+    if let Some(cors) = &route.cors
+        && let Some(mut preflight) =
+            security::handle_cors_preflight(cors, req.method(), req.headers())
+    {
+        ex.status = preflight.status().as_u16();
+        preflight
+            .headers_mut()
+            .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
+        attach_alt_svc(
+            preflight.headers_mut(),
+            snap,
+            downstream_tls,
+            downstream_version,
         );
-        match limiter.check(req.headers(), client, snap.clock.now_ns()) {
+        return preflight.map(|body| GuardedBody::new(body, ex).boxed_unsync());
+    }
+
+    if let Some(jwt) = &route.jwt {
+        match jwt.authenticate(req.headers()) {
+            Ok(claim_headers) => {
+                for (name, val) in claim_headers {
+                    req.headers_mut().insert(name, val);
+                }
+            }
+            Err(_) => {
+                metrics.reject(Reject::Unauthorized);
+                let mut resp = Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")
+                    .header(X_REQUEST_ID.clone(), ex.request_id.clone())
+                    .body(full("unauthorized\n"))
+                    .expect("static 401 response is valid");
+                if let Some(cors) = &route.cors {
+                    let origin = req
+                        .headers()
+                        .get(http::header::ORIGIN)
+                        .and_then(|v| v.to_str().ok());
+                    security::apply_cors_response(cors, origin, resp.headers_mut());
+                }
+                ex.status = StatusCode::UNAUTHORIZED.as_u16();
+                return resp.map(|body| GuardedBody::new(body, ex).boxed_unsync());
+            }
+        }
+    }
+
+    if let Some(limiter) = &route.rate_limit {
+        match limiter.check(req.headers(), client_ip, snap.clock.now_ns()) {
             Decision::Allow => {}
             Decision::AllowUntracked => {
                 metrics
@@ -149,22 +247,55 @@ pub(crate) async fn handle(
     }
 
     let settings = &pool.settings;
-    let upgrade_protocol = (req.version() == Version::HTTP_11
+    let h1_upgrade_protocol = (downstream_version == Version::HTTP_11
         && headers::wants_upgrade(req.headers()))
     .then(|| req.headers().get(UPGRADE).cloned())
     .flatten();
-    if upgrade_protocol.is_some() && settings.transport.protocol == UpstreamProtocol::Http2 {
+    let h2_connect_protocol = (downstream_version == Version::HTTP_2
+        && *req.method() == Method::CONNECT)
+        .then(|| req.extensions().get::<hyper::ext::Protocol>().cloned())
+        .flatten();
+
+    if h1_upgrade_protocol.is_some() && settings.transport.protocol == UpstreamProtocol::Http2 {
         return ex.local(
             StatusCode::NOT_IMPLEMENTED,
             "protocol upgrades need an HTTP/1.1 upstream pool\n",
             None,
         );
     }
-    let mut downstream_upgrade = upgrade_protocol
-        .is_some()
-        .then(|| hyper::upgrade::on(&mut req));
+    if h1_upgrade_protocol.is_none() && h2_connect_protocol.is_none() {
+        downstream_upgrade = None;
+    }
 
     let (mut parts, body) = req.into_parts();
+    let mut h2_connect_tunnel = false;
+    let mut upstream_h2_protocol: Option<hyper::ext::Protocol> = None;
+    let mut upgrade_protocol = h1_upgrade_protocol;
+    if let Some(proto) = h2_connect_protocol {
+        h2_connect_tunnel = true;
+        if settings.transport.protocol == UpstreamProtocol::Http2 {
+            upstream_h2_protocol = Some(proto);
+        } else {
+            // Bridge HTTP/2 Extended CONNECT (RFC 8441) cleanly to an HTTP/1.1 Upgrade backend.
+            parts.method = Method::GET;
+            let proto_val = HeaderValue::from_str(proto.as_str())
+                .unwrap_or_else(|_| HeaderValue::from_static("websocket"));
+            upgrade_protocol = Some(proto_val);
+            if !parts.headers.contains_key("sec-websocket-key")
+                && proto.as_str().eq_ignore_ascii_case("websocket")
+            {
+                parts.headers.insert(
+                    HeaderName::from_static("sec-websocket-key"),
+                    HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+                );
+                parts
+                    .headers
+                    .entry(HeaderName::from_static("sec-websocket-version"))
+                    .or_insert_with(|| HeaderValue::from_static("13"));
+            }
+        }
+    }
+
     let path_and_query = match &route.rewrite {
         None => parts
             .uri
@@ -195,9 +326,110 @@ pub(crate) async fn handle(
         .authority()
         .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
         .or_else(|| parts.headers.get(HOST).cloned());
+
+    let accept_encoding = if route.compression.enabled && downstream_upgrade.is_none() {
+        compress::negotiate(&parts.headers)
+    } else {
+        None
+    };
+    let request_origin = parts
+        .headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let mut cache_miss: Option<(Arc<ResponseCache>, CacheKey, HeaderMap)> = None;
+    let mut bypass_cache_header = false;
+    if route.cache.enabled
+        && downstream_upgrade.is_none()
+        && let Some(resp_cache) = &snap.cache
+    {
+        let authority_key: Box<str> = original_host
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .into();
+        let cache_key = CacheKey {
+            route: route.name.as_ref().into(),
+            method: parts.method.clone(),
+            authority: authority_key,
+            path_and_query: path_and_query.as_str().into(),
+        };
+        match cache::request_cache_mode(&parts.method, &parts.headers) {
+            RequestCacheMode::Lookup => {
+                if let Some(mut hit_resp) = resp_cache.lookup(&cache_key, &parts.headers) {
+                    ex.cache_status = hit_resp
+                        .headers()
+                        .get("x-cache")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| {
+                            if s == "REVALIDATED" {
+                                "REVALIDATED"
+                            } else {
+                                "HIT"
+                            }
+                        });
+                    if let Some(rules) = &route.response_headers {
+                        security::apply_header_mutations(rules, hit_resp.headers_mut());
+                    }
+                    if let Some(cors) = &route.cors {
+                        security::apply_cors_response(
+                            cors,
+                            request_origin.as_deref(),
+                            hit_resp.headers_mut(),
+                        );
+                    }
+                    hit_resp = compress::maybe_compress(
+                        hit_resp,
+                        &parts.method,
+                        accept_encoding,
+                        &route.compression,
+                        metrics,
+                    );
+                    attach_alt_svc(
+                        hit_resp.headers_mut(),
+                        snap,
+                        downstream_tls,
+                        downstream_version,
+                    );
+                    hit_resp
+                        .headers_mut()
+                        .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
+                    ex.status = hit_resp.status().as_u16();
+                    return hit_resp.map(|b| GuardedBody::new(b, ex).boxed_unsync());
+                }
+                metrics.cache(CacheOutcome::Miss);
+                ex.cache_status = Some("MISS");
+                cache_miss = Some((resp_cache.clone(), cache_key, parts.headers.clone()));
+            }
+            RequestCacheMode::Revalidate => {
+                metrics.cache(CacheOutcome::Miss);
+                ex.cache_status = Some("MISS");
+                cache_miss = Some((resp_cache.clone(), cache_key, parts.headers.clone()));
+            }
+            RequestCacheMode::Bypass => {
+                metrics.cache(CacheOutcome::Bypass);
+                ex.cache_status = Some("BYPASS");
+                bypass_cache_header = true;
+            }
+        }
+    }
+
+    let response_post = ResponsePost {
+        method: parts.method.clone(),
+        downstream_tls,
+        downstream_version,
+        accept_encoding,
+        request_origin,
+        cache_miss,
+        bypass_cache_header,
+        is_grpc: ex.is_grpc,
+        h2_connect_tunnel,
+    };
+
     headers::remove_hop_by_hop(
         &mut parts.headers,
-        settings.transport.protocol != UpstreamProtocol::Http1,
+        settings.transport.protocol != UpstreamProtocol::Http1 && upgrade_protocol.is_none(),
     );
     headers::set_forwarded_for(&mut parts.headers, &conn.peer_ip, trust);
     headers::set_forwarded_proto_host(&mut parts.headers, conn.tls, original_host.as_ref(), trust);
@@ -211,6 +443,9 @@ pub(crate) async fn handle(
             .insert(CONNECTION, HeaderValue::from_static("upgrade"));
         parts.headers.insert(UPGRADE, protocol.clone());
     }
+    if let Some(req_rules) = &route.request_headers {
+        security::apply_header_mutations(req_rules, &mut parts.headers);
+    }
     match (&original_host, route.preserve_host) {
         (Some(host), true) => {
             parts.headers.insert(HOST, host.clone());
@@ -220,7 +455,9 @@ pub(crate) async fn handle(
         }
     }
     let version = match settings.transport.protocol {
-        UpstreamProtocol::Http1 | UpstreamProtocol::Adaptive => Version::HTTP_11,
+        UpstreamProtocol::Http1 => Version::HTTP_11,
+        UpstreamProtocol::Adaptive if upgrade_protocol.is_some() => Version::HTTP_11,
+        UpstreamProtocol::Adaptive => Version::HTTP_11,
         UpstreamProtocol::Http2 => Version::HTTP_2,
     };
     let timeout = route.timeout.unwrap_or(settings.request_timeout);
@@ -255,7 +492,10 @@ pub(crate) async fn handle(
     } else {
         // An unbounded or large body is streamed with backpressure and cannot be replayed.
         max_attempts = 1;
-        Outbound::Streaming(Some(body), UploadProgress::new())
+        Outbound::Streaming(
+            Some(body.map_err(Into::into).boxed_unsync()),
+            UploadProgress::new(),
+        )
     };
     let upload = outbound.progress();
 
@@ -319,14 +559,13 @@ pub(crate) async fn handle(
             &mut outbound,
             timeout,
             max_attempts,
+            response_post,
         )
         .await;
     }
 
     let mut tried: SmallVec<[usize; 4]> = SmallVec::new();
     let mut failure: Option<(StatusCode, &'static str)> = None;
-    // A retry's target is chosen (and its budget spent) before the failed attempt is given up,
-    // so a retry is only counted, and an upstream response only discarded, when it can happen.
     let mut next: Option<Selection> = None;
 
     for attempt in 0..max_attempts {
@@ -376,13 +615,10 @@ pub(crate) async fn handle(
             route.preserve_host,
             outbound.next_body(),
             last,
+            upstream_h2_protocol.clone(),
         );
         let sent = Instant::now();
         let mut pending = pool.client.request(request);
-        // The upstream timeout bounds the wait for response headers. While a streamed body is
-        // still being uploaded the client sets the pace, so that phase is bounded by an idle
-        // timeout between body chunks instead, and a slow or broken upload is never charged to
-        // the backend.
         let result = match &upload {
             None => time::timeout(timeout, &mut pending).await.ok(),
             Some(progress) => match await_upload(&mut pending, progress, timeout).await {
@@ -412,13 +648,65 @@ pub(crate) async fn handle(
         let (retry_on, reason) = match result {
             Some(Ok(response)) => {
                 let status = response.status();
+                let grpc_code = response_post
+                    .is_grpc
+                    .then(|| parse_grpc_status(response.headers()))
+                    .flatten();
+                if let Some(code) = grpc_code {
+                    metrics.grpc_status(code);
+                    ex.grpc_status.store(code, Ordering::Relaxed);
+                    if code == 14 {
+                        // Headers-only gRPC UNAVAILABLE: penalize breaker/EWMA and optionally retry.
+                        backend.metrics.record(Outcome::Http5xx);
+                        backend
+                            .ewma
+                            .observe(penalty_us, now_ms, settings.ewma_decay);
+                        ticket.failure(&settings.breaker, now_ms);
+                        let eligible = !last
+                            && settings.retry.on.contains(RetryOn::GrpcUnavailable)
+                            && outbound.replayable();
+                        match eligible
+                            .then(|| {
+                                secure_retry(pool, &tried, now_ms, RetryReason::GrpcUnavailable)
+                            })
+                            .flatten()
+                        {
+                            Some(selection) => {
+                                next = Some(selection);
+                                drop(response);
+                                backend.active.fetch_sub(1, Ordering::Relaxed);
+                                ex.active = None;
+                                continue;
+                            }
+                            None => {
+                                return forward(
+                                    ex,
+                                    response,
+                                    downstream_upgrade.take(),
+                                    response_post,
+                                    member,
+                                    elapsed_us,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
                 if !status.is_server_error() {
                     backend.metrics.record(Outcome::Success);
                     backend
                         .ewma
                         .observe(elapsed_us, now_ms, settings.ewma_decay);
                     ticket.success(&settings.breaker);
-                    return forward(ex, response, downstream_upgrade.take());
+                    return forward(
+                        ex,
+                        response,
+                        downstream_upgrade.take(),
+                        response_post,
+                        member,
+                        elapsed_us,
+                        grpc_code.is_some(),
+                    );
                 }
                 backend.metrics.record(Outcome::Http5xx);
                 backend
@@ -442,7 +730,17 @@ pub(crate) async fn handle(
                         continue;
                     }
                     // No retry possible: the client gets the upstream's own error response.
-                    None => return forward(ex, response, downstream_upgrade.take()),
+                    None => {
+                        return forward(
+                            ex,
+                            response,
+                            downstream_upgrade.take(),
+                            response_post,
+                            member,
+                            elapsed_us,
+                            grpc_code.is_some(),
+                        );
+                    }
                 }
             }
             Some(Err(error)) => {
@@ -583,6 +881,18 @@ where
     }
 }
 
+struct ResponsePost {
+    method: Method,
+    downstream_tls: bool,
+    downstream_version: Version,
+    accept_encoding: Option<compress::Encoding>,
+    request_origin: Option<String>,
+    cache_miss: Option<(Arc<ResponseCache>, CacheKey, HeaderMap)>,
+    bypass_cache_header: bool,
+    is_grpc: bool,
+    h2_connect_tunnel: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_attempt(
     headers: &mut HeaderMap,
@@ -593,6 +903,7 @@ fn build_attempt(
     preserve_host: bool,
     body: ProxyBody,
     last: bool,
+    h2_protocol: Option<hyper::ext::Protocol>,
 ) -> Request<ProxyBody> {
     let mut uri = uri::Parts::default();
     uri.scheme = Some(backend.scheme.clone());
@@ -602,6 +913,9 @@ fn build_attempt(
     *request.method_mut() = method.clone();
     *request.uri_mut() = Uri::from_parts(uri).expect("scheme, authority and path were validated");
     *request.version_mut() = version;
+    if let Some(proto) = h2_protocol {
+        request.extensions_mut().insert(proto);
+    }
     // The last possible attempt takes the headers; earlier ones keep them for a retry.
     *request.headers_mut() = if last {
         std::mem::take(headers)
@@ -616,46 +930,226 @@ fn build_attempt(
     request
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward(
     mut ex: Exchange,
     mut response: Response<ProxyBody>,
     downstream_upgrade: Option<OnUpgrade>,
+    post: ResponsePost,
+    member: usize,
+    elapsed_us: u64,
+    grpc_header_seen: bool,
 ) -> Response<ProxyBody> {
-    ex.status = response.status().as_u16();
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+    let upstream_status = response.status();
+    if upstream_status == StatusCode::SWITCHING_PROTOCOLS
+        || (post.h2_connect_tunnel && upstream_status.is_success())
+    {
         let Some(downstream) = downstream_upgrade else {
-            ex.error = Some("unsolicited 101 from upstream");
+            ex.error = Some("unsolicited upgrade from upstream");
             return ex.local(StatusCode::BAD_GATEWAY, "invalid upstream response\n", None);
         };
         let upstream = hyper::upgrade::on(&mut response);
         let (mut parts, _) = response.into_parts();
-        let protocol = parts.headers.get(UPGRADE).cloned();
-        headers::remove_hop_by_hop(&mut parts.headers, false);
-        parts
-            .headers
-            .insert(CONNECTION, HeaderValue::from_static("upgrade"));
-        if let Some(protocol) = protocol {
-            parts.headers.insert(UPGRADE, protocol);
+        if post.h2_connect_tunnel {
+            // RFC 8441 Extended CONNECT replies 200 OK downstream with no Upgrade/Connection headers.
+            parts.status = StatusCode::OK;
+            headers::remove_hop_by_hop(&mut parts.headers, true);
+            ex.snapshot
+                .metrics
+                .h2_connect_ws_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            let protocol = parts.headers.get(UPGRADE).cloned();
+            headers::remove_hop_by_hop(&mut parts.headers, false);
+            parts
+                .headers
+                .insert(CONNECTION, HeaderValue::from_static("upgrade"));
+            if let Some(protocol) = protocol {
+                parts.headers.insert(UPGRADE, protocol);
+            }
         }
         parts
             .headers
             .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
+        ex.status = parts.status.as_u16();
         // The tunnel inherits the backend's in-flight count; the exchange stops tracking it.
-        if let (Some(route), Some(member)) = (ex.route, ex.active.take()) {
+        if let (Some(route), Some(active_member)) = (ex.route, ex.active.take()) {
             upgrade::spawn_tunnel(
-                upgrade::ActiveSlot::new(ex.snapshot.clone(), route, member),
+                upgrade::ActiveSlot::new(ex.snapshot.clone(), route, active_member),
                 downstream,
                 upstream,
             );
         }
         return Response::from_parts(parts, GuardedBody::new(empty(), ex).boxed_unsync());
     }
-    let (mut parts, body) = response.into_parts();
+
+    ex.status = upstream_status.as_u16();
+    let (mut parts, mut body) = response.into_parts();
     headers::remove_hop_by_hop(&mut parts.headers, false);
+
+    if post.is_grpc && !grpc_header_seen {
+        body = ProxyBody::new(GrpcInspectBody {
+            inner: body,
+            snapshot: ex.snapshot.clone(),
+            route_idx: ex.route,
+            member,
+            elapsed_us,
+            grpc_status: ex.grpc_status.clone(),
+        });
+    }
+
+    if let Some((resp_cache, key, orig_req_headers)) = post.cache_miss {
+        let default_ttl = ex
+            .route
+            .map(|idx| ex.snapshot.routes[idx].cache.default_ttl)
+            .unwrap_or(Duration::ZERO);
+        if let Some(plan) = cache::plan_store(
+            key,
+            &orig_req_headers,
+            parts.status,
+            &parts.headers,
+            default_ttl,
+            resp_cache.spec.max_entry_bytes,
+        ) {
+            body = ProxyBody::new(TeeCacheBody::new(body, resp_cache, plan));
+        }
+        parts
+            .headers
+            .insert("x-cache", HeaderValue::from_static("MISS"));
+    } else if post.bypass_cache_header {
+        parts
+            .headers
+            .insert("x-cache", HeaderValue::from_static("BYPASS"));
+    }
+
+    if let Some(route_idx) = ex.route {
+        let route = &*ex.snapshot.routes[route_idx];
+        if let Some(rules) = &route.response_headers {
+            security::apply_header_mutations(rules, &mut parts.headers);
+        }
+        if let Some(cors) = &route.cors {
+            security::apply_cors_response(cors, post.request_origin.as_deref(), &mut parts.headers);
+        }
+        let resp = Response::from_parts(parts, body);
+        let mut compressed = compress::maybe_compress(
+            resp,
+            &post.method,
+            post.accept_encoding,
+            &route.compression,
+            &ex.snapshot.metrics,
+        );
+        attach_alt_svc(
+            compressed.headers_mut(),
+            &ex.snapshot,
+            post.downstream_tls,
+            post.downstream_version,
+        );
+        compressed
+            .headers_mut()
+            .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
+        return compressed.map(|b| GuardedBody::new(b, ex).boxed_unsync());
+    }
+
+    attach_alt_svc(
+        &mut parts.headers,
+        &ex.snapshot,
+        post.downstream_tls,
+        post.downstream_version,
+    );
     parts
         .headers
         .insert(X_REQUEST_ID.clone(), ex.request_id.clone());
     Response::from_parts(parts, GuardedBody::new(body, ex).boxed_unsync())
+}
+
+fn attach_alt_svc(headers: &mut HeaderMap, snap: &Snapshot, tls: bool, version: Version) {
+    if !tls || version == Version::HTTP_3 || headers.contains_key(ALT_SVC) {
+        return;
+    }
+    let port = snap.h3_port.load(Ordering::Relaxed);
+    if port != 0
+        && let Ok(val) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
+    {
+        headers.insert(ALT_SVC, val);
+    }
+}
+
+fn is_grpc_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim_start()
+                .get(..16)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/grpc"))
+        })
+}
+
+fn parse_grpc_status(headers: &HeaderMap) -> Option<u8> {
+    headers
+        .get("grpc-status")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|&code| code <= 16)
+}
+
+fn is_grpc_server_failure(code: u8) -> bool {
+    // UNKNOWN(2), DEADLINE_EXCEEDED(4), INTERNAL(13), UNAVAILABLE(14), DATA_LOSS(15)
+    matches!(code, 2 | 4 | 13 | 14 | 15)
+}
+
+pin_project! {
+    /// Inspects trailing HTTP/2 `grpc-status` headers on streaming gRPC responses.
+    struct GrpcInspectBody<B> {
+        #[pin]
+        inner: B,
+        snapshot: Arc<Snapshot>,
+        route_idx: Option<usize>,
+        member: usize,
+        elapsed_us: u64,
+        grpc_status: Arc<AtomicU8>,
+    }
+}
+
+impl<B> http_body::Body for GrpcInspectBody<B>
+where
+    B: http_body::Body<Data = Bytes, Error = BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let next = ready!(this.inner.poll_frame(cx));
+        if let Some(Ok(ref frame)) = next
+            && let Some(trailers) = frame.trailers_ref()
+            && let Some(code) = parse_grpc_status(trailers)
+        {
+            this.grpc_status.store(code, Ordering::Relaxed);
+            this.snapshot.metrics.grpc_status(code);
+            if is_grpc_server_failure(code)
+                && let Some(route_idx) = *this.route_idx
+                && let Some(route) = this.snapshot.routes.get(route_idx)
+                && let Some(member) = route.pool.members.get(*this.member)
+            {
+                let backend = &member.backend;
+                let now_ms = this.snapshot.clock.now_ms();
+                backend.metrics.record(Outcome::Http5xx);
+                backend
+                    .ewma
+                    .observe(*this.elapsed_us, now_ms, route.pool.settings.ewma_decay);
+                if let Some(ticket) = backend.breaker.admit(now_ms, &route.pool.settings.breaker) {
+                    backend
+                        .breaker
+                        .on_failure(ticket, &route.pool.settings.breaker, now_ms);
+                }
+            }
+        }
+        Poll::Ready(next)
+    }
 }
 
 struct HedgeLeg<'a> {
@@ -714,6 +1208,7 @@ async fn execute_hedged(
     outbound: &mut Outbound,
     timeout: Duration,
     max_retry_attempts: u32,
+    response_post: ResponsePost,
 ) -> Response<ProxyBody> {
     let snap = ex.snapshot.clone();
     let pool = &snap.routes[route_index].pool;
@@ -754,6 +1249,7 @@ async fn execute_hedged(
             preserve_host,
             outbound.next_body(),
             false,
+            None,
         );
         HedgeLeg {
             leg_index,
@@ -837,8 +1333,9 @@ async fn execute_hedged(
                     ex.upstream = Some(leg.member);
                     ex.attempts = legs_launched + retries_used;
                     ex.upstream_time = Some(elapsed);
+                    let member = leg.member;
                     drop(legs);
-                    return forward(ex, response, None);
+                    return forward(ex, response, None, response_post, member, elapsed_us, false);
                 }
                 leg.backend.metrics.record(Outcome::Http5xx);
                 leg.backend
@@ -943,7 +1440,8 @@ async fn execute_hedged(
     if let Some((member, elapsed, response)) = last_error_response {
         ex.upstream = Some(member);
         ex.upstream_time = Some(elapsed);
-        return forward(ex, response, None);
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        return forward(ex, response, None, response_post, member, elapsed_us, false);
     }
     let (status, message) = match failure {
         Some((member, elapsed, status, msg)) => {
@@ -996,7 +1494,7 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 enum Outbound {
     Empty,
     Buffered(Bytes),
-    Streaming(Option<Incoming>, Arc<UploadProgress>),
+    Streaming(Option<ProxyBody>, Arc<UploadProgress>),
 }
 
 impl Outbound {
@@ -1006,11 +1504,7 @@ impl Outbound {
             Self::Buffered(bytes) => full(bytes.clone()),
             Self::Streaming(body, progress) => body
                 .take()
-                .map(|body| {
-                    TrackedBody::new(body, progress.clone())
-                        .map_err(BoxError::from)
-                        .boxed_unsync()
-                })
+                .map(|body| TrackedBody::new(body, progress.clone()).boxed_unsync())
                 .unwrap_or_else(empty),
         }
     }
@@ -1068,9 +1562,15 @@ impl Drop for TicketGuard<'_> {
 struct Exchange {
     snapshot: Arc<Snapshot>,
     started: Instant,
+    started_unix_ns: u64,
     method: Method,
-    /// Path without the query string; only captured when access logging is on.
+    /// Path without the query string; used by access logging and OTLP spans.
     path: Option<Box<str>>,
+    otel_target: Option<Box<str>>,
+    protocol: &'static str,
+    is_grpc: bool,
+    cache_status: Option<&'static str>,
+    grpc_status: Arc<AtomicU8>,
     client: IpAddr,
     request_id: HeaderValue,
     trace: TraceContext,
@@ -1090,7 +1590,7 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn new(snapshot: Arc<Snapshot>, conn: &ConnInfo, req: &Request<Incoming>) -> Self {
+    fn new<B>(snapshot: Arc<Snapshot>, conn: &ConnInfo, req: &Request<B>) -> Self {
         snapshot.metrics.requests.inc(0);
         let trace = TraceContext::from_headers(req.headers());
         let request_id = req
@@ -1100,11 +1600,26 @@ impl Exchange {
             .cloned()
             .unwrap_or_else(|| trace.request_id());
         let access_log = snapshot.global.access_log;
+        let record_otel = snapshot
+            .otel
+            .as_ref()
+            .is_some_and(|handle| handle.should_sample());
+        let protocol = match req.version() {
+            Version::HTTP_3 => "h3",
+            Version::HTTP_2 => "h2",
+            _ => "http/1.1",
+        };
         Self {
             snapshot,
             started: Instant::now(),
+            started_unix_ns: if record_otel { otel::unix_ns_now() } else { 0 },
             method: req.method().clone(),
             path: access_log.then(|| req.uri().path().into()),
+            otel_target: record_otel.then(|| req.uri().path().into()),
+            protocol,
+            is_grpc: is_grpc_content_type(req.headers()),
+            cache_status: None,
+            grpc_status: Arc::new(AtomicU8::new(255)),
             client: conn.peer.ip(),
             request_id,
             trace,
@@ -1179,12 +1694,35 @@ impl Drop for Exchange {
             route.metrics.responses.record(self.status);
             route.metrics.duration.observe(elapsed);
         }
-        if !snap.global.access_log {
-            return;
-        }
         let upstream = route
             .zip(self.upstream)
             .map(|(route, member)| route.pool.members[member].backend.url);
+        if let Some(otel) = &snap.otel
+            && let Some(target) = self.otel_target.take()
+        {
+            let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            let grpc_code = self.grpc_status.load(Ordering::Relaxed);
+            otel.try_record(SpanRecord {
+                trace_id: self.trace.trace_id,
+                span_id: self.trace.span_id,
+                parent_span_id: self.trace.parent_id,
+                name: format!("{} {}", self.method, target),
+                start_unix_ns: self.started_unix_ns,
+                end_unix_ns: self.started_unix_ns.saturating_add(elapsed_ns),
+                http_method: self.method.as_str().to_owned(),
+                http_target: target.into_string(),
+                http_status: self.status,
+                route: route.map_or_else(|| "-".into(), |r| r.name.to_string()),
+                upstream,
+                protocol: self.protocol,
+                cache_status: self.cache_status,
+                grpc_status: (grpc_code <= 16).then_some(grpc_code),
+                error: self.error,
+            });
+        }
+        if !snap.global.access_log {
+            return;
+        }
         accesslog::record(&accesslog::Entry {
             request_id: self.request_id.as_bytes(),
             trace_id: self.trace.trace_id,

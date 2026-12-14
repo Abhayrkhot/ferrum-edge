@@ -20,17 +20,24 @@ mod admin;
 mod balancer;
 mod body;
 mod breaker;
+mod cache;
 mod client;
+mod compress;
 pub mod config;
+mod discovery;
 mod error;
+mod h3;
 mod headers;
 mod health;
 mod limits;
 mod metrics;
+mod otel;
 mod proxy;
+mod proxy_proto;
 mod ratelimit;
 mod retry;
 mod runtime;
+mod security;
 mod server;
 mod shadow;
 mod tls;
@@ -38,8 +45,10 @@ mod trace;
 mod upgrade;
 
 pub use config::{
-    BackendConfig, Config, HedgingConfig, Policy, PoolConfig, RateLimitKey, RetryOn, RouteConfig,
-    ShadowConfig, UpstreamProtocol,
+    BackendConfig, CacheConfig, CompressionConfig, CompressionLevel, Config, CorsConfig,
+    DiscoveryConfig, DiscoveryKind, HeaderMutationConfig, HedgingConfig, JwtConfig, Policy,
+    PoolConfig, RateLimitKey, RetryOn, RouteCacheConfig, RouteConfig, ShadowConfig,
+    TelemetryConfig, UpstreamProtocol,
 };
 pub use error::{ProxyError, ProxyResult};
 pub use server::{Proxy, ProxyHandle, serve, serve_with_shutdown, shutdown_signal};

@@ -42,6 +42,11 @@ request.
 | `GET /_proxy/status` | JSON: generation, pools, backends (health, circuit, in-flight, counts), routes |
 | `POST /_proxy/reload` | same as SIGHUP; 200 with the new generation, 422 with the error |
 | `POST /_proxy/shadow/reset` | reset halted shadow canary state across all shadow routes (or `POST /_proxy/shadow/<route>/reset` for one route) |
+| `POST /_proxy/cache/purge` | flush all entries from the HTTP response cache |
+
+When `admin_bearer_token` is set, endpoints require `Authorization: Bearer <token>` (compared in
+constant time); `/_proxy/live` and `/_proxy/ready` stay unauthenticated when
+`admin_public_probes = true` (default).
 
 ## Metrics
 
@@ -49,7 +54,7 @@ request.
 |---|---|---|
 | `ferrum_requests_total` | counter | |
 | `ferrum_inflight_requests`, `ferrum_available_capacity` | gauge | |
-| `ferrum_rejected_total` | counter | `reason`: `global_overload`, `pool_queue_full`, `pool_queue_timeout`, `rate_limited`, `no_route`, `no_healthy_backend`, `bad_request` |
+| `ferrum_rejected_total` | counter | `reason`: `global_overload`, `pool_queue_full`, `pool_queue_timeout`, `rate_limited`, `no_route`, `no_healthy_backend`, `bad_request`, `forbidden`, `unauthorized` |
 | `ferrum_route_responses_total` | counter | `route`, `code` (`1xx`..`5xx`) |
 | `ferrum_route_request_duration_seconds` | histogram | `route` (arrival to last body byte) |
 | `ferrum_backend_requests_total` | counter | `pool`, `backend`, `outcome`: `success`, `http_5xx`, `connect_error`, `reset`, `timeout` |
@@ -67,6 +72,14 @@ request.
 | `ferrum_pool_no_healthy_backend_total`, `ferrum_pool_queue_full_total`, `ferrum_pool_queue_timeout_total` | counter | `pool` |
 | `ferrum_pool_queue_depth`, `ferrum_pool_available_slots` | gauge | `pool` |
 | `ferrum_connections_active`, `ferrum_connections_total` | gauge, counter | |
+| `ferrum_http3_connections_total`, `ferrum_http3_requests_total` | counter | |
+| `ferrum_h2_connect_websockets_total`, `ferrum_proxy_protocol_errors_total` | counter | |
+| `ferrum_compressed_responses_total` | counter | `encoding`: `zstd`, `br`, `gzip` |
+| `ferrum_cache_requests_total`, `ferrum_cache_evictions_total` | counter | `outcome`: `hit`, `miss`, `bypass`, `revalidated` |
+| `ferrum_cache_entries`, `ferrum_cache_used_bytes` | gauge | |
+| `ferrum_grpc_responses_total` | counter | `code` (`0`..`16`) |
+| `ferrum_pool_discovery_refreshes_total` | counter | `pool`, `result` |
+| `ferrum_otel_spans_total`, `ferrum_otel_export_errors_total` | counter | `state`: `queued`, `exported`, `dropped` |
 | `ferrum_tls_handshake_failures_total` | counter | |
 | `ferrum_upgrades_total`, `ferrum_upgrades_active` | counter, gauge | |
 | `ferrum_config_generation`, `ferrum_config_reloads_total` | gauge, counter | `result` |

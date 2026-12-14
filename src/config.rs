@@ -20,6 +20,7 @@ use http::{
     HeaderName, HeaderValue, Uri,
     uri::{Authority, Scheme},
 };
+use ipnet::IpNet;
 use serde::{Deserialize, Deserializer};
 
 use crate::error::{ProxyError, ProxyResult};
@@ -52,6 +53,24 @@ pub struct Config {
     pub http2: bool,
     #[serde(default = "default_http2_streams")]
     pub http2_max_concurrent_streams: u32,
+    /// Accept HTTP/3 over QUIC (UDP on the same socket address as `listen`). Requires `[tls]`.
+    #[serde(default)]
+    pub http3: bool,
+    /// Parse inbound HAProxy PROXY protocol v1 or v2 headers on the data listener before TLS/HTTP.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// Require `Authorization: Bearer <token>` on the admin listener.
+    #[serde(default)]
+    pub admin_bearer_token: Option<String>,
+    /// Keep `/_proxy/live` and `/_proxy/ready` accessible without `admin_bearer_token`.
+    #[serde(default = "default_true")]
+    pub admin_public_probes: bool,
+    /// Global client IP/CIDR allowlist. Empty allows any IP not in `ip_deny`.
+    #[serde(default)]
+    pub ip_allow: Vec<String>,
+    /// Global client IP/CIDR denylist, evaluated before `ip_allow`.
+    #[serde(default)]
+    pub ip_deny: Vec<String>,
     /// Time a client has to send complete request headers (slowloris protection).
     #[serde(default = "default_header_read_timeout_ms")]
     pub header_read_timeout_ms: u64,
@@ -69,6 +88,12 @@ pub struct Config {
     pub pools: Vec<PoolConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+    #[serde(default)]
+    pub compression: CompressionConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
     /// Pool settings written at the top level: defaults for every pool.
     #[serde(flatten)]
     pub defaults: PoolSettingsConfig,
@@ -87,7 +112,10 @@ pub struct BackendConfig {
 #[derive(Clone, Debug, Deserialize)]
 pub struct PoolConfig {
     pub name: String,
+    #[serde(default)]
     pub backends: Vec<BackendConfig>,
+    #[serde(default)]
+    pub discovery: Option<DiscoveryConfig>,
     /// Bound on in-flight requests for this pool. Requests beyond it wait in a bounded FIFO queue.
     #[serde(default)]
     pub max_concurrent_requests: Option<usize>,
@@ -222,6 +250,8 @@ pub enum RetryOn {
     Timeout,
     /// The upstream answered 502, 503 or 504. Idempotent methods only.
     GatewayError,
+    /// The upstream answered a gRPC response with headers-only `grpc-status: 14` (UNAVAILABLE).
+    GrpcUnavailable,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -268,6 +298,136 @@ pub struct RouteConfig {
     pub preserve_host: bool,
     pub rate_limit: Option<RateLimitConfig>,
     pub shadow: Option<ShadowConfig>,
+    #[serde(default)]
+    pub ip_allow: Vec<String>,
+    #[serde(default)]
+    pub ip_deny: Vec<String>,
+    pub jwt: Option<JwtConfig>,
+    pub cors: Option<CorsConfig>,
+    pub request_headers: Option<HeaderMutationConfig>,
+    pub response_headers: Option<HeaderMutationConfig>,
+    pub compression: Option<CompressionConfig>,
+    pub cache: Option<RouteCacheConfig>,
+}
+
+/// DNS service discovery configuration for a pool.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    /// Lookup mode: `a`, `aaaa`, or `srv`.
+    pub kind: DiscoveryKind,
+    /// DNS hostname (`kind = "a"`/`"aaaa"`) or SRV service name (`_svc._tcp.example.internal`).
+    pub target: String,
+    /// Upstream URL scheme (`http` or `https`); defaults to `https` when `upstream_tls` is set.
+    pub scheme: Option<String>,
+    /// Target TCP port for `a`/`aaaa` records; defaults to 80 (http) or 443 (https).
+    pub port: Option<u16>,
+    /// Lower bound on refresh / DNS TTL clamping, in seconds.
+    pub min_ttl_secs: Option<u64>,
+    /// Upper bound on refresh / DNS TTL clamping, in seconds.
+    pub max_ttl_secs: Option<u64>,
+    /// Retain static `backends` if DNS returns an empty set or fails transiently.
+    pub fallback_to_static: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryKind {
+    A,
+    Aaaa,
+    Srv,
+}
+
+/// OpenTelemetry OTLP/HTTP trace exporter settings.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    pub otlp_endpoint: Option<String>,
+    pub service_name: Option<String>,
+    pub sample_rate: Option<f64>,
+    pub batch_size: Option<usize>,
+    pub flush_interval_ms: Option<u64>,
+    pub max_queue_size: Option<usize>,
+}
+
+/// Route-level JWT authentication and claim-to-header propagation.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    pub algorithm: String,
+    pub secret: Option<String>,
+    pub public_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub issuers: Vec<String>,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    pub leeway_secs: Option<u64>,
+    #[serde(default)]
+    pub claims_to_headers: BTreeMap<String, String>,
+}
+
+/// Route-level CORS policy.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorsConfig {
+    #[serde(default)]
+    pub allow_origins: Vec<String>,
+    #[serde(default)]
+    pub allow_methods: Vec<String>,
+    #[serde(default)]
+    pub allow_headers: Vec<String>,
+    #[serde(default)]
+    pub expose_headers: Vec<String>,
+    pub allow_credentials: Option<bool>,
+    pub max_age_secs: Option<u64>,
+}
+
+/// Header manipulation applied to proxied requests or responses.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderMutationConfig {
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    #[serde(default)]
+    pub add: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// Streaming response compression settings (gzip, br, zstd).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompressionConfig {
+    pub enabled: Option<bool>,
+    pub min_bytes: Option<usize>,
+    pub level: Option<CompressionLevel>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionLevel {
+    Fastest,
+    #[default]
+    Default,
+    Best,
+}
+
+/// Bounded in-memory HTTP response cache settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    pub enabled: Option<bool>,
+    pub max_bytes: Option<usize>,
+    pub max_entry_bytes: Option<usize>,
+    pub default_ttl_secs: Option<u64>,
+}
+
+/// Per-route cache override.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteCacheConfig {
+    pub enabled: Option<bool>,
+    pub default_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -379,6 +539,17 @@ pub mod defaults {
     pub const SHADOW_AUTO_HALT_MIN_SAMPLES: u64 = 50;
     pub const SHADOW_AUTO_HALT_5XX_DELTA: f64 = 0.02;
     pub const SHADOW_AUTO_HALT_LATENCY_RATIO: f64 = 3.0;
+    pub const DISCOVERY_MIN_TTL_SECS: u64 = 5;
+    pub const DISCOVERY_MAX_TTL_SECS: u64 = 300;
+    pub const TELEMETRY_SERVICE_NAME: &str = "ferrum-edge";
+    pub const TELEMETRY_SAMPLE_RATE: f64 = 1.0;
+    pub const TELEMETRY_BATCH_SIZE: usize = 128;
+    pub const TELEMETRY_FLUSH_INTERVAL_MS: u64 = 1_000;
+    pub const TELEMETRY_MAX_QUEUE_SIZE: usize = 4_096;
+    pub const JWT_LEEWAY_SECS: u64 = 60;
+    pub const COMPRESSION_MIN_BYTES: usize = 1_024;
+    pub const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+    pub const CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -398,14 +569,111 @@ pub(crate) struct GlobalSettings {
     pub max_concurrent_requests: usize,
     pub trust_forwarded_headers: bool,
     pub access_log: bool,
+    pub admin_bearer_token: Option<String>,
+    pub admin_public_probes: bool,
+    pub ip_allow: Vec<IpNet>,
+    pub ip_deny: Vec<IpNet>,
+    pub telemetry: Option<TelemetrySpec>,
+    pub compression: CompressionSpec,
+    pub cache: CacheSpec,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedPool {
     pub name: String,
     pub backends: Vec<ResolvedBackend>,
+    pub static_backends: Vec<ResolvedBackend>,
+    pub discovery: Option<DiscoverySpec>,
     pub settings: PoolSettings,
     pub limits: Option<PoolLimits>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoverySpec {
+    pub kind: DiscoveryKind,
+    pub target: String,
+    pub scheme: Scheme,
+    pub default_port: u16,
+    pub min_ttl: Duration,
+    pub max_ttl: Duration,
+    pub fallback_to_static: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TelemetrySpec {
+    pub endpoint: String,
+    pub service_name: String,
+    pub sample_rate: f64,
+    pub batch_size: usize,
+    pub flush_interval: Duration,
+    pub max_queue_size: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompressionSpec {
+    pub enabled: bool,
+    pub min_bytes: usize,
+    pub level: CompressionLevel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CacheSpec {
+    pub enabled: bool,
+    pub max_bytes: usize,
+    pub max_entry_bytes: usize,
+    pub default_ttl: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouteCacheSpec {
+    pub enabled: bool,
+    pub default_ttl: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JwtAlgorithm {
+    Hs256,
+    Hs384,
+    Hs512,
+    Rs256,
+    Rs384,
+    Rs512,
+    Es256,
+    Es384,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JwtKeySpec {
+    Hmac(String),
+    Pem(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JwtSpec {
+    pub algorithm: JwtAlgorithm,
+    pub key: JwtKeySpec,
+    pub issuers: Vec<String>,
+    pub audiences: Vec<String>,
+    pub leeway_secs: u64,
+    pub claims_to_headers: Vec<(String, HeaderName)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CorsSpec {
+    pub allow_any_origin: bool,
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<http::Method>,
+    pub allow_headers: Vec<HeaderName>,
+    pub expose_headers: Vec<HeaderName>,
+    pub allow_credentials: bool,
+    pub max_age: Option<Duration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderMutationSpec {
+    pub set: Vec<(HeaderName, HeaderValue)>,
+    pub add: Vec<(HeaderName, HeaderValue)>,
+    pub remove: Vec<HeaderName>,
 }
 
 #[derive(Clone, Debug)]
@@ -497,6 +765,7 @@ impl RetryOnSet {
             RetryOn::Reset => 2,
             RetryOn::Timeout => 4,
             RetryOn::GatewayError => 8,
+            RetryOn::GrpcUnavailable => 16,
         }
     }
     pub fn contains(self, on: RetryOn) -> bool {
@@ -520,6 +789,14 @@ pub(crate) struct ResolvedRoute {
     pub preserve_host: bool,
     pub rate_limit: Option<RateLimitSpec>,
     pub shadow: Option<ShadowSpec>,
+    pub ip_allow: Vec<IpNet>,
+    pub ip_deny: Vec<IpNet>,
+    pub jwt: Option<JwtSpec>,
+    pub cors: Option<CorsSpec>,
+    pub request_headers: Option<HeaderMutationSpec>,
+    pub response_headers: Option<HeaderMutationSpec>,
+    pub compression: CompressionSpec,
+    pub cache: RouteCacheSpec,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -607,21 +884,47 @@ impl Config {
                 field: "http2_max_concurrent_streams",
             });
         }
+        if self.http3 && self.tls.is_none() {
+            return Err(ProxyError::Tls {
+                context: "http3".into(),
+                reason: "http3 requires [tls] to be configured".into(),
+            });
+        }
+        let admin_bearer_token = match self.admin_bearer_token.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ProxyError::InvalidSecurity {
+                        context: "admin_bearer_token".into(),
+                        reason: "token must not be empty".into(),
+                    });
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let global_ip_allow = resolve_ip_list("global.ip_allow", &self.ip_allow)?;
+        let global_ip_deny = resolve_ip_list("global.ip_deny", &self.ip_deny)?;
+        let telemetry = resolve_telemetry(&self.telemetry)?;
+        let global_compression = resolve_compression(&self.compression, None)?;
+        let global_cache = resolve_cache(&self.cache)?;
         nonzero("header_read_timeout_ms", self.header_read_timeout_ms)?;
         nonzero("shutdown_grace_period_ms", self.shutdown_grace_period_ms)?;
 
-        let empty = PoolSettingsConfig::default();
-        let mut declared: Vec<(
-            &str,
-            &[BackendConfig],
+        type DeclaredPool<'a> = (
+            &'a str,
+            &'a [BackendConfig],
+            Option<&'a DiscoveryConfig>,
             Option<PoolLimits>,
-            &PoolSettingsConfig,
-        )> = Vec::new();
+            &'a PoolSettingsConfig,
+        );
+        let empty = PoolSettingsConfig::default();
+        let mut declared: Vec<DeclaredPool<'_>> = Vec::new();
         if !self.backends.is_empty() {
             if self.pools.iter().any(|pool| pool.name == "default") {
                 return Err(ProxyError::AmbiguousDefaultPool);
             }
-            declared.push(("default", &self.backends, None, &empty));
+            declared.push(("default", &self.backends, None, None, &empty));
         }
         for pool in &self.pools {
             reject_extra(&format!("pool {}", pool.name), &pool.extra)?;
@@ -641,7 +944,13 @@ impl Config {
                     })
                 }
             };
-            declared.push((&pool.name, &pool.backends, limits, &pool.settings));
+            declared.push((
+                &pool.name,
+                &pool.backends,
+                pool.discovery.as_ref(),
+                limits,
+                &pool.settings,
+            ));
         }
         if declared.is_empty() {
             return Err(ProxyError::NoBackends);
@@ -649,7 +958,7 @@ impl Config {
 
         let mut names = HashSet::new();
         let mut pools = Vec::with_capacity(declared.len());
-        for (name, backends, limits, settings) in declared {
+        for (name, backends, discovery, limits, settings) in declared {
             if name.is_empty()
                 || !name
                     .bytes()
@@ -660,10 +969,13 @@ impl Config {
             if !names.insert(name) {
                 return Err(ProxyError::DuplicatePool { name: name.into() });
             }
-            if backends.is_empty() {
+            if backends.is_empty() && discovery.is_none() {
                 return Err(ProxyError::EmptyPool { pool: name.into() });
             }
             let settings = resolve_settings(&self.defaults, settings)?;
+            let discovery = discovery
+                .map(|cfg| resolve_discovery(name, cfg, settings.transport.tls.is_some()))
+                .transpose()?;
             let mut seen = HashSet::new();
             let mut total: u64 = 0;
             let mut resolved_backends = Vec::with_capacity(backends.len());
@@ -693,13 +1005,15 @@ impl Config {
             }
             pools.push(ResolvedPool {
                 name: name.into(),
-                backends: resolved_backends,
+                backends: resolved_backends.clone(),
+                static_backends: resolved_backends,
+                discovery,
                 settings,
                 limits,
             });
         }
 
-        let routes = self.resolve_routes(&pools)?;
+        let routes = self.resolve_routes(&pools, global_compression, global_cache)?;
         Ok(Resolved {
             pools,
             routes,
@@ -707,11 +1021,23 @@ impl Config {
                 max_concurrent_requests: self.max_concurrent_requests,
                 trust_forwarded_headers: self.trust_forwarded_headers,
                 access_log: self.access_log,
+                admin_bearer_token,
+                admin_public_probes: self.admin_public_probes,
+                ip_allow: global_ip_allow,
+                ip_deny: global_ip_deny,
+                telemetry,
+                compression: global_compression,
+                cache: global_cache,
             },
         })
     }
 
-    fn resolve_routes(&self, pools: &[ResolvedPool]) -> ProxyResult<Vec<ResolvedRoute>> {
+    fn resolve_routes(
+        &self,
+        pools: &[ResolvedPool],
+        global_compression: CompressionSpec,
+        global_cache: CacheSpec,
+    ) -> ProxyResult<Vec<ResolvedRoute>> {
         let has_pool = |name: &str| pools.iter().any(|pool| pool.name == name);
         if self.routes.is_empty() {
             let pool = if has_pool("default") {
@@ -732,6 +1058,17 @@ impl Config {
                 preserve_host: false,
                 rate_limit: None,
                 shadow: None,
+                ip_allow: Vec::new(),
+                ip_deny: Vec::new(),
+                jwt: None,
+                cors: None,
+                request_headers: None,
+                response_headers: None,
+                compression: global_compression,
+                cache: RouteCacheSpec {
+                    enabled: global_cache.enabled,
+                    default_ttl: global_cache.default_ttl,
+                },
             }]);
         }
         let mut names = HashSet::new();
@@ -815,6 +1152,37 @@ impl Config {
                 .as_ref()
                 .map(|shadow| resolve_shadow(&name, &pool, shadow, pools))
                 .transpose()?;
+            let ip_allow = resolve_ip_list(&format!("route {name}.ip_allow"), &route.ip_allow)?;
+            let ip_deny = resolve_ip_list(&format!("route {name}.ip_deny"), &route.ip_deny)?;
+            let jwt = route
+                .jwt
+                .as_ref()
+                .map(|jwt| resolve_jwt(&name, jwt))
+                .transpose()?;
+            let cors = route
+                .cors
+                .as_ref()
+                .map(|cors| resolve_cors(&name, cors))
+                .transpose()?;
+            let request_headers = route
+                .request_headers
+                .as_ref()
+                .map(|rules| {
+                    resolve_header_mutation(&format!("route {name}.request_headers"), rules, true)
+                })
+                .transpose()?;
+            let response_headers = route
+                .response_headers
+                .as_ref()
+                .map(|rules| {
+                    resolve_header_mutation(&format!("route {name}.response_headers"), rules, false)
+                })
+                .transpose()?;
+            let compression = match &route.compression {
+                Some(override_cfg) => resolve_compression(override_cfg, Some(global_compression))?,
+                None => global_compression,
+            };
+            let cache = resolve_route_cache(route.cache.as_ref(), global_cache)?;
             routes.push(ResolvedRoute {
                 name,
                 pool,
@@ -826,6 +1194,14 @@ impl Config {
                 preserve_host: route.preserve_host,
                 rate_limit,
                 shadow,
+                ip_allow,
+                ip_deny,
+                jwt,
+                cors,
+                request_headers,
+                response_headers,
+                compression,
+                cache,
             });
         }
         Ok(routes)
@@ -1136,6 +1512,465 @@ fn resolve_rate_limit(route: &str, limit: &RateLimitConfig) -> ProxyResult<RateL
         requests_per_second: rps,
         burst,
         key: limit.key.clone(),
+    })
+}
+
+fn resolve_discovery(
+    pool: &str,
+    cfg: &DiscoveryConfig,
+    has_upstream_tls: bool,
+) -> ProxyResult<DiscoverySpec> {
+    let invalid = |reason: String| ProxyError::InvalidDiscovery {
+        pool: pool.into(),
+        reason,
+    };
+    let target = cfg.target.trim();
+    if target.is_empty()
+        || target.contains(['/', '\\', '?', '#'])
+        || target.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(invalid(format!("invalid DNS target {:?}", cfg.target)));
+    }
+    if target.contains(':') {
+        return Err(invalid(
+            "discovery.target must not include a port; use discovery.port instead".into(),
+        ));
+    }
+    let default_scheme = if has_upstream_tls { "https" } else { "http" };
+    let (scheme, scheme_port) = match cfg
+        .scheme
+        .as_deref()
+        .unwrap_or(default_scheme)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "http" => (Scheme::HTTP, 80),
+        "https" => (Scheme::HTTPS, 443),
+        other => {
+            return Err(invalid(format!(
+                "discovery.scheme must be \"http\" or \"https\", got {other:?}"
+            )));
+        }
+    };
+    let default_port = match (cfg.kind, cfg.port) {
+        (DiscoveryKind::Srv, Some(_)) => {
+            return Err(invalid(
+                "discovery.port cannot be set for SRV discovery (ports come from SRV records)"
+                    .into(),
+            ));
+        }
+        (DiscoveryKind::Srv, None) => scheme_port,
+        (_, Some(0)) => {
+            return Err(invalid("discovery.port must be between 1 and 65535".into()));
+        }
+        (_, Some(port)) => port,
+        (_, None) => scheme_port,
+    };
+    let min_ttl_secs = cfg.min_ttl_secs.unwrap_or(defaults::DISCOVERY_MIN_TTL_SECS);
+    if min_ttl_secs == 0 {
+        return Err(invalid(
+            "discovery.min_ttl_secs must be greater than zero".into(),
+        ));
+    }
+    let max_ttl_secs = cfg.max_ttl_secs.unwrap_or(defaults::DISCOVERY_MAX_TTL_SECS);
+    if max_ttl_secs < min_ttl_secs {
+        return Err(invalid(
+            "discovery.max_ttl_secs must be >= min_ttl_secs".into(),
+        ));
+    }
+    Ok(DiscoverySpec {
+        kind: cfg.kind,
+        target: target.to_ascii_lowercase(),
+        scheme,
+        default_port,
+        min_ttl: Duration::from_secs(min_ttl_secs),
+        max_ttl: Duration::from_secs(max_ttl_secs),
+        fallback_to_static: cfg.fallback_to_static.unwrap_or(true),
+    })
+}
+
+fn resolve_telemetry(cfg: &TelemetryConfig) -> ProxyResult<Option<TelemetrySpec>> {
+    let invalid = |reason: String| ProxyError::InvalidTelemetry { reason };
+    let Some(raw_endpoint) = cfg.otlp_endpoint.as_deref() else {
+        return Ok(None);
+    };
+    let trimmed = raw_endpoint.trim();
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|e| invalid(format!("invalid otlp_endpoint {trimmed:?}: {e}")))?;
+    let scheme = uri
+        .scheme_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if scheme != "http" && scheme != "https" {
+        return Err(invalid(format!(
+            "otlp_endpoint must use http or https, got {trimmed:?}"
+        )));
+    }
+    if uri.authority().is_none() {
+        return Err(invalid(format!(
+            "otlp_endpoint must include host/port: {trimmed:?}"
+        )));
+    }
+    let endpoint = if uri.path() == "/" || uri.path().is_empty() {
+        format!("{}/v1/traces", trimmed.trim_end_matches('/'))
+    } else {
+        trimmed.to_owned()
+    };
+    let service_name = cfg
+        .service_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(defaults::TELEMETRY_SERVICE_NAME)
+        .to_owned();
+    let sample_rate = cfg.sample_rate.unwrap_or(defaults::TELEMETRY_SAMPLE_RATE);
+    if !sample_rate.is_finite() || !(0.0..=1.0).contains(&sample_rate) {
+        return Err(invalid(format!(
+            "telemetry.sample_rate must be in [0.0, 1.0], got {sample_rate}"
+        )));
+    }
+    let batch_size = cfg.batch_size.unwrap_or(defaults::TELEMETRY_BATCH_SIZE);
+    if batch_size == 0 {
+        return Err(invalid(
+            "telemetry.batch_size must be greater than zero".into(),
+        ));
+    }
+    let flush_ms = cfg
+        .flush_interval_ms
+        .unwrap_or(defaults::TELEMETRY_FLUSH_INTERVAL_MS);
+    if flush_ms == 0 {
+        return Err(invalid(
+            "telemetry.flush_interval_ms must be greater than zero".into(),
+        ));
+    }
+    let max_queue_size = cfg
+        .max_queue_size
+        .unwrap_or(defaults::TELEMETRY_MAX_QUEUE_SIZE);
+    if max_queue_size == 0 {
+        return Err(invalid(
+            "telemetry.max_queue_size must be greater than zero".into(),
+        ));
+    }
+    Ok(Some(TelemetrySpec {
+        endpoint,
+        service_name,
+        sample_rate,
+        batch_size,
+        flush_interval: Duration::from_millis(flush_ms),
+        max_queue_size,
+    }))
+}
+
+fn resolve_ip_list(context: &str, entries: &[String]) -> ProxyResult<Vec<IpNet>> {
+    let mut nets = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let trimmed = raw.trim();
+        let net = IpNet::from_str(trimmed)
+            .or_else(|_| std::net::IpAddr::from_str(trimmed).map(IpNet::from))
+            .map_err(|_| ProxyError::InvalidSecurity {
+                context: context.into(),
+                reason: format!("invalid IP or CIDR entry {raw:?}"),
+            })?;
+        nets.push(net);
+    }
+    Ok(nets)
+}
+
+fn resolve_jwt(route: &str, cfg: &JwtConfig) -> ProxyResult<JwtSpec> {
+    let invalid = |reason: String| ProxyError::InvalidSecurity {
+        context: format!("route {route}.jwt"),
+        reason,
+    };
+    let alg = match cfg.algorithm.trim().to_ascii_uppercase().as_str() {
+        "HS256" => JwtAlgorithm::Hs256,
+        "HS384" => JwtAlgorithm::Hs384,
+        "HS512" => JwtAlgorithm::Hs512,
+        "RS256" => JwtAlgorithm::Rs256,
+        "RS384" => JwtAlgorithm::Rs384,
+        "RS512" => JwtAlgorithm::Rs512,
+        "ES256" => JwtAlgorithm::Es256,
+        "ES384" => JwtAlgorithm::Es384,
+        other => {
+            return Err(invalid(format!("unsupported JWT algorithm {other:?}")));
+        }
+    };
+    let key = match alg {
+        JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512 => {
+            if cfg.public_key_file.is_some() {
+                return Err(invalid(
+                    "HMAC algorithm requires `secret`, not `public_key_file`".into(),
+                ));
+            }
+            let secret = cfg
+                .secret
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("HMAC JWT requires a non-empty `secret`".into()))?;
+            JwtKeySpec::Hmac(secret.to_owned())
+        }
+        _ => {
+            if cfg.secret.is_some() {
+                return Err(invalid(
+                    "asymmetric JWT requires `public_key_file`, not `secret`".into(),
+                ));
+            }
+            let path = cfg
+                .public_key_file
+                .as_ref()
+                .ok_or_else(|| invalid("asymmetric JWT requires `public_key_file`".into()))?;
+            let pem = std::fs::read(path).map_err(|e| {
+                invalid(format!(
+                    "failed to read public_key_file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if pem.is_empty() {
+                return Err(invalid("public_key_file must not be empty".into()));
+            }
+            JwtKeySpec::Pem(pem)
+        }
+    };
+    let mut claims_to_headers = Vec::with_capacity(cfg.claims_to_headers.len());
+    for (claim, header) in &cfg.claims_to_headers {
+        if claim.trim().is_empty() {
+            return Err(invalid(
+                "claims_to_headers claim name must not be empty".into(),
+            ));
+        }
+        let name = HeaderName::from_bytes(header.trim().as_bytes()).map_err(|_| {
+            invalid(format!(
+                "invalid header name {header:?} in claims_to_headers"
+            ))
+        })?;
+        if is_reserved_framing_header(&name) {
+            return Err(invalid(format!(
+                "claims_to_headers cannot overwrite reserved header {name}"
+            )));
+        }
+        claims_to_headers.push((claim.trim().to_owned(), name));
+    }
+    Ok(JwtSpec {
+        algorithm: alg,
+        key,
+        issuers: cfg.issuers.clone(),
+        audiences: cfg.audiences.clone(),
+        leeway_secs: cfg.leeway_secs.unwrap_or(defaults::JWT_LEEWAY_SECS),
+        claims_to_headers,
+    })
+}
+
+fn resolve_cors(route: &str, cfg: &CorsConfig) -> ProxyResult<CorsSpec> {
+    let invalid = |reason: String| ProxyError::InvalidSecurity {
+        context: format!("route {route}.cors"),
+        reason,
+    };
+    if cfg.allow_origins.is_empty() {
+        return Err(invalid("allow_origins must not be empty".into()));
+    }
+    let allow_credentials = cfg.allow_credentials.unwrap_or(false);
+    let mut allow_any_origin = false;
+    let mut allow_origins = Vec::new();
+    for raw in &cfg.allow_origins {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            if allow_credentials {
+                return Err(invalid(
+                    "allow_origins = [\"*\"] cannot be combined with allow_credentials = true"
+                        .into(),
+                ));
+            }
+            allow_any_origin = true;
+        } else if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b',')
+        {
+            return Err(invalid(format!("invalid CORS origin {raw:?}")));
+        } else {
+            allow_origins.push(trimmed.to_owned());
+        }
+    }
+    let mut allow_methods = Vec::new();
+    if cfg.allow_methods.is_empty() {
+        allow_methods.extend([
+            http::Method::GET,
+            http::Method::POST,
+            http::Method::PUT,
+            http::Method::PATCH,
+            http::Method::DELETE,
+            http::Method::OPTIONS,
+        ]);
+    } else {
+        for raw in &cfg.allow_methods {
+            let method = http::Method::from_bytes(raw.trim().as_bytes()).map_err(|_| {
+                invalid(format!("invalid HTTP method {raw:?} in cors.allow_methods"))
+            })?;
+            allow_methods.push(method);
+        }
+    }
+    let mut allow_headers = Vec::with_capacity(cfg.allow_headers.len());
+    for raw in &cfg.allow_headers {
+        let name = HeaderName::from_bytes(raw.trim().as_bytes())
+            .map_err(|_| invalid(format!("invalid header name {raw:?} in cors.allow_headers")))?;
+        allow_headers.push(name);
+    }
+    let mut expose_headers = Vec::with_capacity(cfg.expose_headers.len());
+    for raw in &cfg.expose_headers {
+        let name = HeaderName::from_bytes(raw.trim().as_bytes()).map_err(|_| {
+            invalid(format!(
+                "invalid header name {raw:?} in cors.expose_headers"
+            ))
+        })?;
+        expose_headers.push(name);
+    }
+    let max_age = match cfg.max_age_secs {
+        Some(0) => return Err(invalid("max_age_secs must be greater than zero".into())),
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => Some(Duration::from_secs(600)),
+    };
+    Ok(CorsSpec {
+        allow_any_origin,
+        allow_origins,
+        allow_methods,
+        allow_headers,
+        expose_headers,
+        allow_credentials,
+        max_age,
+    })
+}
+
+fn is_reserved_framing_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "content-length"
+            | "host"
+    )
+}
+
+fn resolve_header_mutation(
+    context: &str,
+    cfg: &HeaderMutationConfig,
+    is_request: bool,
+) -> ProxyResult<HeaderMutationSpec> {
+    let invalid = |reason: String| ProxyError::InvalidSecurity {
+        context: context.into(),
+        reason,
+    };
+    let mut set = Vec::with_capacity(cfg.set.len());
+    for (k, v) in &cfg.set {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|_| invalid(format!("invalid header name {k:?}")))?;
+        if is_reserved_framing_header(&name) || (!is_request && name.as_str() == "content-encoding")
+        {
+            return Err(invalid(format!("cannot mutate reserved header {name}")));
+        }
+        let val = HeaderValue::from_str(v)
+            .map_err(|_| invalid(format!("invalid header value for {name}")))?;
+        set.push((name, val));
+    }
+    let mut add = Vec::with_capacity(cfg.add.len());
+    for (k, v) in &cfg.add {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|_| invalid(format!("invalid header name {k:?}")))?;
+        if is_reserved_framing_header(&name) {
+            return Err(invalid(format!("cannot add reserved header {name}")));
+        }
+        let val = HeaderValue::from_str(v)
+            .map_err(|_| invalid(format!("invalid header value for {name}")))?;
+        add.push((name, val));
+    }
+    let mut remove = Vec::with_capacity(cfg.remove.len());
+    for k in &cfg.remove {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|_| invalid(format!("invalid header name {k:?}")))?;
+        if is_reserved_framing_header(&name) {
+            return Err(invalid(format!("cannot remove reserved header {name}")));
+        }
+        remove.push(name);
+    }
+    Ok(HeaderMutationSpec { set, add, remove })
+}
+
+fn resolve_compression(
+    cfg: &CompressionConfig,
+    fallback: Option<CompressionSpec>,
+) -> ProxyResult<CompressionSpec> {
+    let base = fallback.unwrap_or(CompressionSpec {
+        enabled: false,
+        min_bytes: defaults::COMPRESSION_MIN_BYTES,
+        level: CompressionLevel::Default,
+    });
+    let enabled = cfg.enabled.unwrap_or(base.enabled);
+    let min_bytes = cfg.min_bytes.unwrap_or(base.min_bytes);
+    if min_bytes == 0 {
+        return Err(ProxyError::InvalidCompression {
+            reason: "min_bytes must be greater than zero".into(),
+        });
+    }
+    let level = cfg.level.unwrap_or(base.level);
+    Ok(CompressionSpec {
+        enabled,
+        min_bytes,
+        level,
+    })
+}
+
+fn resolve_cache(cfg: &CacheConfig) -> ProxyResult<CacheSpec> {
+    let enabled = cfg.enabled.unwrap_or(false);
+    let max_bytes = cfg.max_bytes.unwrap_or(defaults::CACHE_MAX_BYTES);
+    if max_bytes == 0 {
+        return Err(ProxyError::InvalidCache {
+            reason: "max_bytes must be greater than zero".into(),
+        });
+    }
+    let max_entry_bytes = cfg
+        .max_entry_bytes
+        .unwrap_or(defaults::CACHE_MAX_ENTRY_BYTES);
+    if max_entry_bytes == 0 || max_entry_bytes > max_bytes {
+        return Err(ProxyError::InvalidCache {
+            reason: "max_entry_bytes must be in [1, max_bytes]".into(),
+        });
+    }
+    let default_ttl_secs = cfg.default_ttl_secs.unwrap_or(0);
+    Ok(CacheSpec {
+        enabled,
+        max_bytes,
+        max_entry_bytes,
+        default_ttl: Duration::from_secs(default_ttl_secs),
+    })
+}
+
+fn resolve_route_cache(
+    cfg: Option<&RouteCacheConfig>,
+    global: CacheSpec,
+) -> ProxyResult<RouteCacheSpec> {
+    let Some(cfg) = cfg else {
+        return Ok(RouteCacheSpec {
+            enabled: global.enabled,
+            default_ttl: global.default_ttl,
+        });
+    };
+    let enabled = cfg.enabled.unwrap_or(global.enabled);
+    if enabled && !global.enabled {
+        return Err(ProxyError::InvalidCache {
+            reason: "route cache cannot be enabled unless top-level [cache] enabled = true".into(),
+        });
+    }
+    let default_ttl = match cfg.default_ttl_secs {
+        Some(secs) => Duration::from_secs(secs),
+        None => global.default_ttl,
+    };
+    Ok(RouteCacheSpec {
+        enabled,
+        default_ttl,
     })
 }
 
@@ -1588,6 +2423,42 @@ mod tests {
                 ),
                 |e| matches!(e, ProxyError::InvalidShadow { .. }),
             ),
+            (
+                "http3 requires tls",
+                format!("{base}http3 = true\n{BACKENDS}"),
+                |e| matches!(e, ProxyError::Tls { .. }),
+            ),
+            (
+                "invalid cidr in ip_allow",
+                format!("{base}ip_allow = ['not-an-ip']\n{BACKENDS}"),
+                |e| matches!(e, ProxyError::InvalidSecurity { .. }),
+            ),
+            (
+                "srv discovery forbids explicit port",
+                format!(
+                    "{base}[[pools]]\nname = 'd'\ndiscovery = {{ kind = 'srv', target = '_http._tcp.svc', port = 8080 }}\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidDiscovery { .. }),
+            ),
+            (
+                "cors wildcard forbids credentials",
+                format!(
+                    "{base}{BACKENDS}[[routes]]\n[routes.cors]\nallow_origins = ['*']\nallow_credentials = true\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidSecurity { .. }),
+            ),
+            (
+                "telemetry invalid endpoint",
+                format!("{base}{BACKENDS}[telemetry]\notlp_endpoint = 'ftp://localhost:4318'\n"),
+                |e| matches!(e, ProxyError::InvalidTelemetry { .. }),
+            ),
+            (
+                "cache max_entry exceeds max_bytes",
+                format!(
+                    "{base}{BACKENDS}[cache]\nenabled = true\nmax_bytes = 100\nmax_entry_bytes = 200\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidCache { .. }),
+            ),
         ];
         for (name, text, expected) in cases {
             let error = parse(&text).expect_err(name);
@@ -1673,6 +2544,7 @@ mod tests {
         for text in [
             include_str!("../proxy.example.toml"),
             include_str!("../examples/multi-pool.toml"),
+            include_str!("../examples/enterprise.toml"),
         ] {
             let config: Config = toml::from_str(text).unwrap();
             // TLS files in the examples are placeholders; everything else must validate.

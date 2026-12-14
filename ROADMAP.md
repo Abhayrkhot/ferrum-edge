@@ -9,7 +9,7 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Host (exact and wildcard), segment-aware path-prefix and header route matching
 - [x] Per-route rate limits, prefix strip/rewrite, timeouts and Host preservation
 - [x] Validated atomic reload on SIGHUP and `POST /_proxy/reload`, preserving backend state
-- [ ] Service discovery (DNS SRV or Kubernetes EndpointSlices) feeding pools
+- [x] Service discovery (DNS A/AAAA and RFC 2782 SRV) feeding pools with TTL-clamped refreshes
 
 ## Resilience and overload control
 
@@ -28,7 +28,7 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] Liveness and draining-aware readiness endpoints
 - [x] Labeled status counters, latency histograms, retry/queue/rejection counters
 - [x] W3C trace-context propagation with per-hop span ids in access logs
-- [ ] OTLP span export
+- [x] Non-blocking batched OTLP/HTTP trace span export and full gRPC trailer awareness (`grpc_unavailable` retries)
 
 ## Transport
 
@@ -36,8 +36,8 @@ Every checked item ships with integration tests over real sockets and a clean
 - [x] HTTPS upstreams with custom CAs and mutual TLS
 - [x] HTTP/2 downstream (h2c and TLS) and upstream (h2c and TLS)
 - [x] WebSocket-style upgrades, SSE streaming and client-disconnect cancellation tests
-- [ ] WebSocket over HTTP/2 (RFC 8441)
-- [ ] HTTP/3
+- [x] WebSocket over HTTP/2 (RFC 8441 Extended CONNECT bridged to HTTP/1.1 or HTTP/2 backends)
+- [x] HTTP/3 over QUIC (`quinn` + `h3`, `Alt-Svc` advertisement, hot-reloadable TLS 1.3 certs)
 
 ## Performance evidence
 

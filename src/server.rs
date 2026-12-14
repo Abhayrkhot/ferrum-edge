@@ -15,7 +15,8 @@ use hyper_util::{
     server::conn::auto,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     sync::{Semaphore, watch},
     task::JoinHandle,
     time,
@@ -27,7 +28,9 @@ use crate::{
     admin,
     config::Config,
     error::ProxyResult,
+    h3,
     proxy::{self, ConnInfo},
+    proxy_proto,
     runtime::{FixedSettings, Shared, stopped},
 };
 
@@ -70,6 +73,25 @@ impl ProxyHandle {
     /// The Prometheus exposition, as served on `/_proxy/metrics`.
     pub fn metrics(&self) -> String {
         admin::render_metrics(&self.shared)
+    }
+
+    /// The bound UDP port of the HTTP/3 listener, if `http3 = true`.
+    pub fn h3_port(&self) -> Option<u16> {
+        let port = self.shared.h3_port.load(Ordering::Acquire);
+        (port != 0).then_some(port)
+    }
+
+    #[doc(hidden)]
+    pub fn configure_dns_server(&self, nameserver: SocketAddr) -> ProxyResult<()> {
+        let resolver = crate::discovery::build_udp_resolver(nameserver).map_err(|reason| {
+            crate::error::ProxyError::InvalidDiscovery {
+                pool: "<test>".into(),
+                reason,
+            }
+        })?;
+        self.shared.set_discovery_resolver(resolver);
+        self.shared.restart_discovery();
+        Ok(())
     }
 }
 
@@ -115,6 +137,24 @@ impl Proxy {
         let shared = self.shared;
         let (stop_data, stop_data_rx) = watch::channel(false);
         let (stop_admin, stop_admin_rx) = watch::channel(false);
+        let (stop_h3, stop_h3_rx) = watch::channel(false);
+        let h3_task = if shared.fixed.http3 {
+            let udp_addr = listener
+                .local_addr()
+                .map_err(crate::error::ProxyError::Server)?;
+            let tls_cfg = shared
+                .initial_server_tls
+                .as_ref()
+                .expect("http3 requires TLS configuration");
+            let handle = h3::spawn_server(udp_addr, tls_cfg, shared.clone(), stop_h3_rx)?;
+            shared
+                .h3_port
+                .store(handle.local_addr.port(), Ordering::Release);
+            *shared.h3_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.endpoint);
+            Some(handle.task)
+        } else {
+            None
+        };
         let data = tokio::spawn(accept_loop(
             listener,
             shared.clone(),
@@ -141,7 +181,12 @@ impl Proxy {
         time::sleep(shared.fixed.shutdown_delay).await;
 
         let _ = stop_data.send(true);
+        let _ = stop_h3.send(true);
         let _ = data.await;
+        if let Some(h3_task) = h3_task {
+            let _ = h3_task.await;
+        }
+        let otel_handle = shared.snapshot.load().otel.clone();
         shared.signal_shutdown();
         let grace = shared.fixed.shutdown_grace_period;
         let drained = time::timeout(grace, async {
@@ -165,6 +210,10 @@ impl Proxy {
         let _ = admin.await;
         for task in background.into_iter().flatten() {
             task.abort();
+        }
+        if let Some(otel) = otel_handle {
+            otel.flush(Duration::from_secs(2)).await;
+            otel.shutdown();
         }
         crate::accesslog::drain(Duration::from_secs(2)).await;
         Ok(())
@@ -216,6 +265,8 @@ fn http_builder(fixed: &FixedSettings, plane: Plane) -> auto::Builder<TokioExecu
         .keep_alive_interval(Some(Duration::from_secs(30)));
     if plane == Plane::Admin || !fixed.http2 {
         builder = builder.http1_only();
+    } else {
+        builder.http2().enable_connect_protocol();
     }
     builder
 }
@@ -273,11 +324,38 @@ async fn accept_loop(
         let token = (plane == Plane::Data).then(|| shared.connections.token());
         let shared = shared.clone();
         let builder = builder.clone();
+        let proxy_proto = plane == Plane::Data && shared.fixed.proxy_protocol;
+        let header_timeout = shared.fixed.header_read_timeout;
         tokio::spawn(async move {
             let _permit = permit;
             let _token = token;
             let _gauge = ConnectionGauge::new(&shared, plane);
-            if tls {
+            if proxy_proto {
+                match proxy_proto::accept(stream, peer, header_timeout).await {
+                    Ok((real_peer, prefixed)) => {
+                        if tls {
+                            serve_tls(prefixed, real_peer, shared, builder).await;
+                        } else {
+                            serve_connection(
+                                TokioIo::new(prefixed),
+                                real_peer,
+                                false,
+                                shared,
+                                builder,
+                                plane,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(reason) => {
+                        shared
+                            .metrics
+                            .proxy_protocol_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        debug!(%peer, reason, "PROXY protocol header rejected");
+                    }
+                }
+            } else if tls {
                 serve_tls(stream, peer, shared, builder).await;
             } else {
                 let io = TokioIo::new(stream);
@@ -287,12 +365,14 @@ async fn accept_loop(
     }
 }
 
-async fn serve_tls(
-    stream: TcpStream,
+async fn serve_tls<S>(
+    stream: S,
     peer: SocketAddr,
     shared: Arc<Shared>,
     builder: Arc<auto::Builder<TokioExecutor>>,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let config = shared
         .tls
         .as_ref()

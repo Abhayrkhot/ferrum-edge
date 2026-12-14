@@ -172,21 +172,23 @@ pub(crate) enum RetryReason {
     Reset = 1,
     Timeout = 2,
     GatewayError = 3,
+    GrpcUnavailable = 4,
 }
 
 impl RetryReason {
-    pub const ALL: [(Self, &'static str); 4] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::ConnectFailure, "connect_failure"),
         (Self::Reset, "reset"),
         (Self::Timeout, "timeout"),
         (Self::GatewayError, "gateway_error"),
+        (Self::GrpcUnavailable, "grpc_unavailable"),
     ];
 }
 
 /// Pool counters only move on failures/hedges, so plain atomics are enough.
 #[derive(Default)]
 pub(crate) struct PoolMetrics {
-    pub retries: [AtomicU64; 4],
+    pub retries: [AtomicU64; 5],
     pub retry_budget_exhausted: AtomicU64,
     pub hedges: AtomicU64,
     pub hedge_wins: AtomicU64,
@@ -194,6 +196,8 @@ pub(crate) struct PoolMetrics {
     pub no_healthy_backend: AtomicU64,
     pub queue_full: AtomicU64,
     pub queue_timeout: AtomicU64,
+    pub discovery_refreshes_ok: AtomicU64,
+    pub discovery_refreshes_failed: AtomicU64,
 }
 
 impl PoolMetrics {
@@ -257,10 +261,12 @@ pub(crate) enum Reject {
     NoRoute = 4,
     NoHealthyBackend = 5,
     BadRequest = 6,
+    Forbidden = 7,
+    Unauthorized = 8,
 }
 
 impl Reject {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 9] = [
         (Self::GlobalOverload, "global_overload"),
         (Self::PoolQueueFull, "pool_queue_full"),
         (Self::PoolQueueTimeout, "pool_queue_timeout"),
@@ -268,6 +274,26 @@ impl Reject {
         (Self::NoRoute, "no_route"),
         (Self::NoHealthyBackend, "no_healthy_backend"),
         (Self::BadRequest, "bad_request"),
+        (Self::Forbidden, "forbidden"),
+        (Self::Unauthorized, "unauthorized"),
+    ];
+}
+
+/// HTTP response cache decision counters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CacheOutcome {
+    Hit = 0,
+    Miss = 1,
+    Bypass = 2,
+    Revalidated = 3,
+}
+
+impl CacheOutcome {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Hit, "hit"),
+        (Self::Miss, "miss"),
+        (Self::Bypass, "bypass"),
+        (Self::Revalidated, "revalidated"),
     ];
 }
 
@@ -276,7 +302,7 @@ pub(crate) struct GlobalMetrics {
     pub requests: Counter,
     /// Admitted requests in flight. Also the global admission counter, so it must be exact.
     pub inflight: AtomicI64,
-    pub rejected: Sharded<7>,
+    pub rejected: Sharded<9>,
     pub connections_total: AtomicU64,
     pub connections_active: AtomicI64,
     pub tls_handshake_failures: AtomicU64,
@@ -285,11 +311,35 @@ pub(crate) struct GlobalMetrics {
     pub reloads_ok: AtomicU64,
     pub reloads_failed: AtomicU64,
     pub rate_limit_table_full: AtomicU64,
+    pub http3_connections_total: AtomicU64,
+    pub http3_requests_total: AtomicU64,
+    pub h2_connect_ws_total: AtomicU64,
+    pub proxy_protocol_errors: AtomicU64,
+    pub compressed_responses: Sharded<3>,
+    pub cache_outcomes: Sharded<4>,
+    pub cache_evictions: AtomicU64,
+    pub grpc_responses: Sharded<17>,
+    pub otel_spans_queued: AtomicU64,
+    pub otel_spans_exported: AtomicU64,
+    pub otel_spans_dropped: AtomicU64,
+    pub otel_export_errors: AtomicU64,
 }
 
 impl GlobalMetrics {
     pub fn reject(&self, reason: Reject) {
         self.rejected.inc(reason as usize);
+    }
+
+    #[inline]
+    pub fn cache(&self, outcome: CacheOutcome) {
+        self.cache_outcomes.inc(outcome as usize);
+    }
+
+    #[inline]
+    pub fn grpc_status(&self, code: u8) {
+        if let Some(slot) = usize::from(code).checked_sub(0).filter(|&idx| idx < 17) {
+            self.grpc_responses.inc(slot);
+        }
     }
 
     /// Admits a request if fewer than `max` are in flight.

@@ -232,6 +232,4 @@ connection pool, which is listed under future work.
 
 ## Limitations and future work
 
-* No OTLP exporter: spans are identified in the access log and propagated, not exported.
-* No HTTP/3, and no WebSocket over HTTP/2 (RFC 8441); upgrades need an HTTP/1.1 or `adaptive` upstream pool.
 * Retries and hedging are configured per pool, not per route, and never cover streamed bodies.

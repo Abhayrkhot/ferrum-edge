@@ -23,6 +23,12 @@ limits).
 | `access_log` | `true` | yes | one JSON line per request on stdout |
 | `http2` | `true` | no | accept h2c (prior knowledge) and h2 over TLS (ALPN) |
 | `http2_max_concurrent_streams` | `256` | no | per HTTP/2 connection |
+| `http3` | `false` | no | enable HTTP/3 over QUIC on the UDP port of `listen` (requires `[tls]`) |
+| `proxy_protocol` | `false` | no | parse HAProxy PROXY protocol v1/v2 headers before TLS/HTTP |
+| `admin_bearer_token` | none | yes | require `Authorization: Bearer <token>` on the admin plane |
+| `admin_public_probes` | `true` | yes | keep `/_proxy/live` and `/_proxy/ready` accessible without `admin_bearer_token` |
+| `ip_allow` | `[]` | yes | global IP/CIDR allowlist (`10.0.0.0/8`, `127.0.0.1/32`) |
+| `ip_deny` | `[]` | yes | global IP/CIDR denylist, evaluated before `ip_allow` |
 | `header_read_timeout_ms` | `10000` | no | time to receive complete request headers |
 | `shutdown_delay_ms` | `0` | no | serve while reporting not-ready after SIGTERM |
 | `shutdown_grace_period_ms` | `30000` | no | time allowed for in-flight requests to finish |
@@ -37,6 +43,34 @@ limits).
 
 When `[tls]` is present the data listener accepts only TLS. Certificate files are re-read on
 reload and apply to new connections.
+
+### `[telemetry]` (OTLP/HTTP trace export)
+
+| key | default | meaning |
+|---|---|---|
+| `otlp_endpoint` | none | OTLP/HTTP JSON endpoint (`http(s)://host:4318` or full `/v1/traces` path) |
+| `service_name` | `ferrum-edge` | OpenTelemetry `service.name` resource attribute |
+| `sample_rate` | `1.0` | head sampling probability in `[0.0, 1.0]` |
+| `batch_size` | `128` | max spans per batch export request |
+| `flush_interval_ms` | `1000` | periodic batch flush interval |
+| `max_queue_size` | `4096` | bounded in-memory queue (drops cleanly rather than blocking traffic) |
+
+### `[compression]` (global default & `[routes.compression]` override)
+
+| key | default | meaning |
+|---|---|---|
+| `enabled` | `false` | enable streaming `zstd`, `br`, and `gzip` response compression |
+| `min_bytes` | `1024` | skip compression when known `Content-Length` is below threshold |
+| `level` | `default` | `fastest`, `default`, or `best` |
+
+### `[cache]` (16-shard bounded response cache)
+
+| key | default | meaning |
+|---|---|---|
+| `enabled` | `false` | enable canonical response caching for `GET`/`HEAD` |
+| `max_bytes` | `67108864` | total memory bound across all 16 shards (64 MiB) |
+| `max_entry_bytes` | `1048576` | max cacheable response body size (1 MiB) |
+| `default_ttl_secs` | `0` | fallback TTL when response lacks `max-age`/`s-maxage` (`0` skips caching) |
 
 ## Pools
 
@@ -62,7 +96,8 @@ top-level `backends` and an explicit pool named `default` is an error.
 | key | default | meaning |
 |---|---|---|
 | `name` | required | letters, digits, `-`, `_` |
-| `backends` | required | `[{ url = "...", weight = 1 }]`; `http` or `https`, no path or query |
+| `backends` | required unless `discovery` set | `[{ url = "...", weight = 1 }]`; `http` or `https`, no path or query |
+| `discovery` | none | dynamic DNS `a`, `aaaa`, or `srv` service discovery (`{ kind = "srv", target = "..." }`) |
 | `max_concurrent_requests` | unlimited | in-flight limit for this pool |
 | `queue_size` | `0` | requests that may wait for a slot when the pool is full |
 | `queue_timeout_ms` | `100` | longest wait before a queued request is shed |
@@ -96,7 +131,7 @@ Merged field by field: a pool's `[pools.retry]` overrides only the keys it sets.
 | key | default | meaning |
 |---|---|---|
 | `attempts` | `2` | total attempts including the first (1 to 5); each on a different backend |
-| `on` | `["connect_failure", "reset"]` | also `timeout`, `gateway_error` (502, 503, 504) |
+| `on` | `["connect_failure", "reset"]` | also `timeout`, `gateway_error` (502, 503, 504), `grpc_unavailable` (headers-only gRPC status 14) |
 | `budget_ratio` | `0.2` | retries allowed as a fraction of original requests |
 | `budget_min_per_second` | `10` | retries always allowed per second |
 | `backoff_base_ms` | `10` | full-jitter exponential backoff base |
@@ -144,6 +179,12 @@ request goes to the pool named `default` (or the only pool).
 | `preserve_host` | `false` | forward the client's host (the request target's authority, else the Host header) instead of the backend authority; requires `protocol = "http1"` |
 | `rate_limit` | none | `{ requests_per_second = 100.0, burst = 200, key = "client_ip" }` |
 | `shadow` | none | asynchronous traffic mirroring with autonomous canary drift halting |
+| `ip_allow`, `ip_deny` | `[]` | per-route IP/CIDR allowlist and denylist |
+| `jwt` | none | JWT verification (`HS*`/`RS*`/`ES*`) and `claims_to_headers` forwarding |
+| `cors` | none | CORS `OPTIONS` preflight handling and response headers |
+| `request_headers`, `response_headers` | none | header `set`, `add`, and `remove` mutations |
+| `compression` | global's | override `{ enabled, min_bytes, level }` per route |
+| `cache` | global's | override `{ enabled, default_ttl_secs }` per route |
 
 ### `[routes.shadow]`
 

@@ -8,23 +8,45 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use http::{Method, Request, Response, StatusCode, header::CONTENT_TYPE};
+use http::{
+    Method, Request, Response, StatusCode,
+    header::{CONTENT_TYPE, WWW_AUTHENTICATE},
+};
 use hyper::body::Incoming;
 use serde_json::json;
 
 use crate::{
     body::{ProxyBody, full},
-    metrics::{self, Outcome, Reject, RetryReason, escape_label, family},
+    compress::Encoding,
+    metrics::{self, CacheOutcome, Outcome, Reject, RetryReason, escape_label, family},
     runtime::Shared,
+    security,
 };
 
 pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<ProxyBody> {
+    let snapshot = shared.snapshot.load();
+    let is_probe = matches!(
+        (req.method(), req.uri().path()),
+        (&Method::GET, "/_proxy/live") | (&Method::GET, "/_proxy/ready")
+    );
+    if let Some(token) = &snapshot.global.admin_bearer_token
+        && !(is_probe && snapshot.global.admin_public_probes)
+        && !security::verify_admin_bearer(token, req.headers())
+    {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(WWW_AUTHENTICATE, "Bearer realm=\"ferrum-admin\"")
+            .body(full("unauthorized\n"))
+            .expect("static response parts are valid");
+    }
+
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/_proxy/live") => text(StatusCode::OK, "live\n"),
         (&Method::GET, "/_proxy/ready") => {
             if shared.is_draining() {
                 text(StatusCode::SERVICE_UNAVAILABLE, "draining\n")
-            } else if shared.snapshot.load().any_available(shared.clock.now_ms()) {
+            } else if snapshot.any_available(shared.clock.now_ms()) {
                 text(StatusCode::OK, "ready\n")
             } else {
                 text(StatusCode::SERVICE_UNAVAILABLE, "no available upstreams\n")
@@ -40,6 +62,17 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
             Err(error) => json_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({ "error": error.to_string(), "generation": shared.generation() }),
+            ),
+        },
+        (&Method::POST, "/_proxy/cache/purge") => match &snapshot.cache {
+            Some(cache) => {
+                let evicted = cache.entry_count();
+                cache.clear();
+                json_response(StatusCode::OK, json!({ "purged_entries": evicted }))
+            }
+            None => json_response(
+                StatusCode::OK,
+                json!({ "purged_entries": 0, "cache_enabled": false }),
             ),
         },
         (&Method::POST, path)
@@ -143,11 +176,18 @@ fn status(shared: &Shared) -> serde_json::Value {
             entry
         })
         .collect();
+    let h3_port = snapshot.h3_port.load(Ordering::Relaxed);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "generation": snapshot.generation,
         "draining": shared.is_draining(),
         "inflight_requests": shared.metrics.inflight.load(Ordering::Relaxed),
+        "http3_port": (h3_port != 0).then_some(h3_port),
+        "cache": snapshot.cache.as_ref().map(|c| json!({
+            "entries": c.entry_count(),
+            "used_bytes": c.used_bytes(),
+            "max_bytes": c.spec.max_bytes,
+        })),
         "pools": pools,
         "routes": routes,
     })
@@ -670,5 +710,183 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         );
         let _ = writeln!(out, "process_open_fds {fds}");
     }
+
+    family(
+        &mut out,
+        "ferrum_http3_connections_total",
+        "counter",
+        "QUIC / HTTP/3 connections established.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_http3_connections_total {}",
+        m.http3_connections_total.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_http3_requests_total",
+        "counter",
+        "Requests served over HTTP/3.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_http3_requests_total {}",
+        m.http3_requests_total.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_h2_connect_websockets_total",
+        "counter",
+        "HTTP/2 Extended CONNECT (RFC 8441) WebSocket upgrades tunneled.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_h2_connect_websockets_total {}",
+        m.h2_connect_ws_total.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_proxy_protocol_errors_total",
+        "counter",
+        "Downstream connections closed due to invalid or timed-out PROXY protocol headers.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_proxy_protocol_errors_total {}",
+        m.proxy_protocol_errors.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_compressed_responses_total",
+        "counter",
+        "Responses compressed on the fly by encoding.",
+    );
+    for (enc, label) in Encoding::ALL {
+        let _ = writeln!(
+            out,
+            "ferrum_compressed_responses_total{{encoding=\"{label}\"}} {}",
+            m.compressed_responses.get(enc as usize)
+        );
+    }
+    family(
+        &mut out,
+        "ferrum_cache_requests_total",
+        "counter",
+        "Response cache lookup outcomes.",
+    );
+    for (outcome, label) in CacheOutcome::ALL {
+        let _ = writeln!(
+            out,
+            "ferrum_cache_requests_total{{outcome=\"{label}\"}} {}",
+            m.cache_outcomes.get(outcome as usize)
+        );
+    }
+    family(
+        &mut out,
+        "ferrum_cache_entries",
+        "gauge",
+        "Currently stored entries in the response cache.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_cache_entries {}",
+        snapshot.cache.as_ref().map_or(0, |c| c.entry_count())
+    );
+    family(
+        &mut out,
+        "ferrum_cache_used_bytes",
+        "gauge",
+        "Bytes occupied by entries in the response cache.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_cache_used_bytes {}",
+        snapshot.cache.as_ref().map_or(0, |c| c.used_bytes())
+    );
+    family(
+        &mut out,
+        "ferrum_cache_evictions_total",
+        "counter",
+        "Cache entries evicted due to byte capacity limits.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_cache_evictions_total {}",
+        m.cache_evictions.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_grpc_responses_total",
+        "counter",
+        "Observed gRPC responses by numeric grpc-status code.",
+    );
+    for code in 0u8..=16u8 {
+        let count = m.grpc_responses.get(usize::from(code));
+        if count > 0 || code == 0 || code == 14 {
+            let _ = writeln!(
+                out,
+                "ferrum_grpc_responses_total{{code=\"{code}\"}} {count}"
+            );
+        }
+    }
+    family(
+        &mut out,
+        "ferrum_pool_discovery_refreshes_total",
+        "counter",
+        "DNS service discovery refreshes by pool and result.",
+    );
+    for pool in &snapshot.pools {
+        if pool.discovery.is_some() {
+            let name = escape_label(&pool.name);
+            let _ = writeln!(
+                out,
+                "ferrum_pool_discovery_refreshes_total{{pool=\"{name}\",result=\"success\"}} {}",
+                pool.state
+                    .metrics
+                    .discovery_refreshes_ok
+                    .load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "ferrum_pool_discovery_refreshes_total{{pool=\"{name}\",result=\"failure\"}} {}",
+                pool.state
+                    .metrics
+                    .discovery_refreshes_failed
+                    .load(Ordering::Relaxed)
+            );
+        }
+    }
+    family(
+        &mut out,
+        "ferrum_otel_spans_total",
+        "counter",
+        "OTLP trace spans by pipeline state.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_otel_spans_total{{state=\"queued\"}} {}",
+        m.otel_spans_queued.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_otel_spans_total{{state=\"exported\"}} {}",
+        m.otel_spans_exported.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_otel_spans_total{{state=\"dropped\"}} {}",
+        m.otel_spans_dropped.load(Ordering::Relaxed)
+    );
+    family(
+        &mut out,
+        "ferrum_otel_export_errors_total",
+        "counter",
+        "Failed OTLP HTTP trace export batch attempts.",
+    );
+    let _ = writeln!(
+        out,
+        "ferrum_otel_export_errors_total {}",
+        m.otel_export_errors.load(Ordering::Relaxed)
+    );
     out
 }

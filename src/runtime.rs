@@ -11,33 +11,38 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
+use hickory_resolver::TokioResolver;
 use http::{
     HeaderValue,
     uri::{Authority, Scheme},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 use tracing::{info, warn};
 
 use crate::{
     balancer::PeakEwma,
     breaker::Breaker,
+    cache::ResponseCache,
     client::{UpstreamClient, build_client},
     config::{
-        Config, GlobalSettings, HostMatcher, PoolLimits, PoolSettings, Resolved, ResolvedBackend,
-        ResolvedRoute,
+        Config, DiscoverySpec, GlobalSettings, HostMatcher, PoolLimits, PoolSettings, Resolved,
+        ResolvedBackend, ResolvedRoute, RouteCacheSpec, TelemetrySpec,
     },
+    discovery,
     error::{ProxyError, ProxyResult},
     health::{self, HealthState},
     limits::PoolLimiter,
     metrics::{BackendMetrics, GlobalMetrics, PoolMetrics, RouteMetrics},
+    otel::OtelHandle,
     ratelimit::RateLimiter,
     retry::RetryBudget,
+    security::RouteJwtValidator,
     shadow::{ShadowRoute, ShadowState},
     tls,
 };
@@ -157,6 +162,7 @@ pub(crate) struct PoolState {
 pub(crate) struct Pool {
     pub name: Arc<str>,
     pub members: Vec<Member>,
+    pub discovery: Option<DiscoverySpec>,
     pub settings: PoolSettings,
     pub client: UpstreamClient,
     pub tls_fingerprint: tls::UpstreamTlsFingerprint,
@@ -214,6 +220,14 @@ pub(crate) struct Route {
     pub preserve_host: bool,
     pub rate_limit: Option<Arc<RateLimiter>>,
     pub shadow: Option<ShadowRoute>,
+    pub ip_allow: Vec<ipnet::IpNet>,
+    pub ip_deny: Vec<ipnet::IpNet>,
+    pub jwt: Option<RouteJwtValidator>,
+    pub cors: Option<crate::config::CorsSpec>,
+    pub request_headers: Option<crate::config::HeaderMutationSpec>,
+    pub response_headers: Option<crate::config::HeaderMutationSpec>,
+    pub compression: crate::config::CompressionSpec,
+    pub cache: RouteCacheSpec,
     pub pool: Arc<Pool>,
     pub metrics: Arc<RouteMetrics>,
     spec: ResolvedRoute,
@@ -285,6 +299,9 @@ pub(crate) struct Snapshot {
     pub clock: Clock,
     pub tunnels: Arc<Tracker>,
     pub hard_stop: watch::Receiver<bool>,
+    pub cache: Option<Arc<ResponseCache>>,
+    pub otel: Option<OtelHandle>,
+    pub h3_port: Arc<AtomicU16>,
 }
 
 impl Snapshot {
@@ -330,6 +347,8 @@ pub(crate) struct FixedSettings {
     pub tls: bool,
     pub http2: bool,
     pub http2_max_concurrent_streams: u32,
+    pub http3: bool,
+    pub proxy_protocol: bool,
     pub max_connections: usize,
     pub header_read_timeout: Duration,
     pub shutdown_grace_period: Duration,
@@ -344,6 +363,8 @@ impl FixedSettings {
             tls: config.tls.is_some(),
             http2: config.http2,
             http2_max_concurrent_streams: config.http2_max_concurrent_streams,
+            http3: config.http3,
+            proxy_protocol: config.proxy_protocol,
             max_connections: config.max_connections,
             header_read_timeout: Duration::from_millis(config.header_read_timeout_ms),
             shutdown_grace_period: Duration::from_millis(config.shutdown_grace_period_ms),
@@ -362,6 +383,10 @@ impl FixedSettings {
             Some("http2")
         } else if self.http2_max_concurrent_streams != other.http2_max_concurrent_streams {
             Some("http2_max_concurrent_streams")
+        } else if self.http3 != other.http3 {
+            Some("http3")
+        } else if self.proxy_protocol != other.proxy_protocol {
+            Some("proxy_protocol")
         } else if self.max_connections != other.max_connections {
             Some("max_connections")
         } else if self.header_read_timeout != other.header_read_timeout {
@@ -422,12 +447,21 @@ pub(crate) struct Shared {
     pub draining: AtomicBool,
     pub fixed: FixedSettings,
     pub tls: Option<ArcSwap<rustls::ServerConfig>>,
+    pub h3_port: Arc<AtomicU16>,
+    pub h3_endpoint: Mutex<Option<quinn::Endpoint>>,
+    pub initial_server_tls: Option<crate::config::ServerTlsConfig>,
     pub config_path: Mutex<Option<PathBuf>>,
     pub connections: Arc<Tracker>,
     pub tunnels: Arc<Tracker>,
     registry: Mutex<Registry>,
     reload_lock: tokio::sync::Mutex<()>,
     health_stop: Mutex<Option<watch::Sender<bool>>>,
+    discovery_stop: Mutex<Option<watch::Sender<bool>>>,
+    discovery_resolver: Mutex<Option<TokioResolver>>,
+    current_resolved: Mutex<Resolved>,
+    discovered_backends: Mutex<HashMap<String, Vec<ResolvedBackend>>>,
+    otel_state: Mutex<Option<(TelemetrySpec, OtelHandle, JoinHandle<()>)>>,
+    cache_state: Mutex<Option<Arc<ResponseCache>>>,
     shutdown: watch::Sender<bool>,
     hard_stop: watch::Sender<bool>,
     generation: AtomicU64,
@@ -435,7 +469,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub async fn new(config: &Config) -> ProxyResult<Arc<Self>> {
-        let resolved = config.resolve()?;
+        let mut resolved = config.resolve()?;
         let fixed = FixedSettings::from_config(config);
         let tls = config
             .tls
@@ -443,15 +477,69 @@ impl Shared {
             .map(|server| tls::server_config(server, config.http2))
             .transpose()?
             .map(ArcSwap::new);
+
+        let metrics: Arc<GlobalMetrics> = Arc::default();
+        let mut discovered_backends = HashMap::new();
+        let has_discovery = resolved.pools.iter().any(|p| p.discovery.is_some());
+        let resolver = if has_discovery {
+            match discovery::build_system_resolver() {
+                Ok(res) => Some(res),
+                Err(err) => {
+                    warn!(%err, "failed to initialize system DNS resolver");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(ref res) = resolver {
+            for pool in &mut resolved.pools {
+                if let Some(spec) = &pool.discovery {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        discovery::resolve_pool_once(res, spec, &pool.static_backends),
+                    )
+                    .await
+                    {
+                        Ok(Ok((backends, _))) => {
+                            discovered_backends.insert(pool.name.clone(), backends.clone());
+                            pool.backends = backends;
+                        }
+                        Ok(Err(err)) => {
+                            warn!(pool = %pool.name, %err, "initial DNS discovery failed; using static backends");
+                        }
+                        Err(_) => {
+                            warn!(pool = %pool.name, "initial DNS discovery timed out; using static backends");
+                        }
+                    }
+                }
+            }
+        }
+
+        let otel_state = resolved.global.telemetry.as_ref().map(|spec| {
+            let (handle, task) = OtelHandle::spawn(spec.clone(), metrics.clone());
+            (spec.clone(), handle, task)
+        });
+        let cache = resolved
+            .global
+            .cache
+            .enabled
+            .then(|| Arc::new(ResponseCache::new(resolved.global.cache, metrics.clone())));
+        let h3_port = Arc::new(AtomicU16::new(0));
+
         let mut registry = Registry::default();
         let context = Context {
-            metrics: Arc::default(),
+            metrics: metrics.clone(),
             clock: Clock::new(),
             tunnels: Arc::default(),
             hard_stop: watch::channel(false).0,
+            cache: cache.clone(),
+            otel: otel_state.as_ref().map(|(_, h, _)| h.clone()),
+            h3_port: h3_port.clone(),
         };
         let (snapshot, fresh) = build_snapshot(&resolved, None, &mut registry, &context, 1)?;
         health::probe_fresh(&fresh).await;
+
         let shared = Arc::new(Self {
             snapshot: ArcSwap::from_pointee(snapshot),
             metrics: context.metrics.clone(),
@@ -459,17 +547,27 @@ impl Shared {
             draining: AtomicBool::new(false),
             fixed,
             tls,
+            h3_port,
+            h3_endpoint: Mutex::new(None),
+            initial_server_tls: config.tls.clone(),
             config_path: Mutex::new(None),
             connections: Arc::default(),
             tunnels: context.tunnels.clone(),
             registry: Mutex::new(registry),
             reload_lock: tokio::sync::Mutex::new(()),
             health_stop: Mutex::new(None),
+            discovery_stop: Mutex::new(None),
+            discovery_resolver: Mutex::new(resolver),
+            current_resolved: Mutex::new(resolved),
+            discovered_backends: Mutex::new(discovered_backends),
+            otel_state: Mutex::new(otel_state),
+            cache_state: Mutex::new(cache),
             shutdown: watch::channel(false).0,
             hard_stop: context.hard_stop,
             generation: AtomicU64::new(1),
         });
         shared.restart_health_checks();
+        shared.restart_discovery();
         Ok(shared)
     }
 
@@ -486,11 +584,25 @@ impl Shared {
     }
 
     fn context(&self) -> Context {
+        let otel = self
+            .otel_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, h, _)| h.clone());
+        let cache = self
+            .cache_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Context {
             metrics: self.metrics.clone(),
             clock: self.clock,
             tunnels: self.tunnels.clone(),
             hard_stop: self.hard_stop.clone(),
+            cache,
+            otel,
+            h3_port: self.h3_port.clone(),
         }
     }
 
@@ -514,11 +626,19 @@ impl Shared {
         {
             stop.send_replace(true);
         }
+        if let Some(stop) = self
+            .discovery_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            stop.send_replace(true);
+        }
     }
 
     /// Validates `config`, builds a new snapshot that adopts surviving state, probes newly added
     /// backends, and publishes it atomically. On any error the running snapshot is untouched.
-    pub async fn reload(&self, config: &Config) -> ProxyResult<u64> {
+    pub async fn reload(self: &Arc<Self>, config: &Config) -> ProxyResult<u64> {
         let result = self.try_reload(config).await;
         match &result {
             Ok(generation) => {
@@ -533,9 +653,9 @@ impl Shared {
         result
     }
 
-    async fn try_reload(&self, config: &Config) -> ProxyResult<u64> {
+    async fn try_reload(self: &Arc<Self>, config: &Config) -> ProxyResult<u64> {
         let _serialized = self.reload_lock.lock().await;
-        let resolved = config.resolve()?;
+        let mut resolved = config.resolve()?;
         if let Some(field) = self
             .fixed
             .first_difference(&FixedSettings::from_config(config))
@@ -547,6 +667,31 @@ impl Shared {
             .as_ref()
             .map(|server| tls::server_config(server, config.http2))
             .transpose()?;
+        let quic_tls = if self.fixed.http3 {
+            config
+                .tls
+                .as_ref()
+                .map(crate::h3::build_quinn_server_config)
+                .transpose()?
+        } else {
+            None
+        };
+
+        self.reconcile_cache_and_otel(&resolved.global);
+        {
+            let discovered = self
+                .discovered_backends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for pool in &mut resolved.pools {
+                if pool.discovery.is_some()
+                    && let Some(backends) = discovered.get(&pool.name)
+                {
+                    pool.backends = backends.clone();
+                }
+            }
+        }
+
         let previous = self.snapshot.load_full();
         let generation = previous.generation + 1;
         let (snapshot, fresh) = {
@@ -564,13 +709,171 @@ impl Shared {
         if let (Some(current), Some(next)) = (&self.tls, tls) {
             current.store(next);
         }
+        if let Some(next_quic) = quic_tls
+            && let Some(endpoint) = self
+                .h3_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+        {
+            endpoint.set_server_config(Some(next_quic));
+        }
+        *self
+            .current_resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = resolved;
+        self.snapshot.store(Arc::new(snapshot));
+        self.generation.store(generation, Ordering::Release);
+        self.restart_health_checks();
+        self.restart_discovery();
+        Ok(generation)
+    }
+
+    fn reconcile_cache_and_otel(&self, global: &GlobalSettings) {
+        {
+            let mut guard = self.cache_state.lock().unwrap_or_else(|e| e.into_inner());
+            match (global.cache.enabled, &*guard) {
+                (false, _) => *guard = None,
+                (true, Some(existing)) if existing.spec == global.cache => {}
+                (true, _) => {
+                    *guard = Some(Arc::new(ResponseCache::new(
+                        global.cache,
+                        self.metrics.clone(),
+                    )));
+                }
+            }
+        }
+        {
+            let mut guard = self.otel_state.lock().unwrap_or_else(|e| e.into_inner());
+            let unchanged = match (&global.telemetry, &*guard) {
+                (None, None) => true,
+                (Some(next), Some((prev, _, _))) => next == prev,
+                _ => false,
+            };
+            if !unchanged {
+                if let Some((_, prev_handle, prev_task)) = guard.take() {
+                    prev_handle.shutdown();
+                    prev_task.abort();
+                }
+                if let Some(spec) = &global.telemetry {
+                    let (handle, task) = OtelHandle::spawn(spec.clone(), self.metrics.clone());
+                    *guard = Some((spec.clone(), handle, task));
+                }
+            }
+        }
+    }
+
+    /// Replaces backends for a DNS-discovered pool atomically while preserving health/breaker
+    /// state for surviving URLs and updating routing snapshots in place.
+    pub async fn apply_discovered_backends(
+        &self,
+        pool_name: &str,
+        backends: Vec<ResolvedBackend>,
+    ) -> ProxyResult<u64> {
+        let _serialized = self.reload_lock.lock().await;
+        let mut next_resolved = self
+            .current_resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(pool_spec) = next_resolved
+            .pools
+            .iter_mut()
+            .find(|p| p.name == pool_name && p.discovery.is_some())
+        else {
+            return Ok(self.generation());
+        };
+        let same = pool_spec.backends.len() == backends.len()
+            && pool_spec
+                .backends
+                .iter()
+                .zip(backends.iter())
+                .all(|(a, b)| a.url == b.url && a.weight == b.weight);
+        if same {
+            return Ok(self.generation());
+        }
+        pool_spec.backends = backends.clone();
+        self.discovered_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pool_name.to_owned(), backends);
+
+        let previous = self.snapshot.load_full();
+        let generation = previous.generation + 1;
+        let (snapshot, fresh) = {
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let context = self.context();
+            build_snapshot(
+                &next_resolved,
+                Some(&previous),
+                &mut registry,
+                &context,
+                generation,
+            )?
+        };
+        health::probe_fresh(&fresh).await;
+        *self
+            .current_resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_resolved;
         self.snapshot.store(Arc::new(snapshot));
         self.generation.store(generation, Ordering::Release);
         self.restart_health_checks();
         Ok(generation)
     }
 
-    pub async fn reload_from_file(&self) -> ProxyResult<u64> {
+    /// Injects a custom DNS resolver (for deterministic mock-DNS tests) and restarts workers.
+    pub fn set_discovery_resolver(&self, resolver: TokioResolver) {
+        *self
+            .discovery_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    pub(crate) fn restart_discovery(self: &Arc<Self>) {
+        let (stop, receiver) = watch::channel(false);
+        let previous = self
+            .discovery_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(stop);
+        if let Some(previous) = previous {
+            previous.send_replace(true);
+        }
+        if *self.shutdown.borrow() {
+            return;
+        }
+        let pools = self
+            .current_resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pools
+            .clone();
+        if !pools.iter().any(|p| p.discovery.is_some()) {
+            return;
+        }
+        let resolver = {
+            let mut guard = self
+                .discovery_resolver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                match discovery::build_system_resolver() {
+                    Ok(res) => *guard = Some(res),
+                    Err(err) => {
+                        warn!(%err, "cannot start DNS discovery workers without resolver");
+                        return;
+                    }
+                }
+            }
+            guard.clone()
+        };
+        if let Some(resolver) = resolver {
+            let _ = discovery::spawn_pool_workers(self, &pools, &resolver, receiver);
+        }
+    }
+
+    pub async fn reload_from_file(self: &Arc<Self>) -> ProxyResult<u64> {
         let path = self
             .config_path
             .lock()
@@ -623,6 +926,9 @@ struct Context {
     clock: Clock,
     tunnels: Arc<Tracker>,
     hard_stop: watch::Sender<bool>,
+    cache: Option<Arc<ResponseCache>>,
+    otel: Option<OtelHandle>,
+    h3_port: Arc<AtomicU16>,
 }
 
 fn build_snapshot(
@@ -689,6 +995,7 @@ fn build_snapshot(
         let pool = Arc::new(Pool {
             name: spec.name.as_str().into(),
             members,
+            discovery: spec.discovery.clone(),
             settings: spec.settings.clone(),
             client,
             tls_fingerprint,
@@ -753,6 +1060,11 @@ fn build_snapshot(
             }
             None => None,
         };
+        let jwt = spec
+            .jwt
+            .as_ref()
+            .map(|jwt_spec| RouteJwtValidator::from_spec(&spec.name, jwt_spec))
+            .transpose()?;
         routes.push(Arc::new(Route {
             name: spec.name.as_str().into(),
             host: spec.host.clone(),
@@ -763,6 +1075,14 @@ fn build_snapshot(
             preserve_host: spec.preserve_host,
             rate_limit,
             shadow,
+            ip_allow: spec.ip_allow.clone(),
+            ip_deny: spec.ip_deny.clone(),
+            jwt,
+            cors: spec.cors.clone(),
+            request_headers: spec.request_headers.clone(),
+            response_headers: spec.response_headers.clone(),
+            compression: spec.compression,
+            cache: spec.cache,
             pool,
             metrics,
             spec: spec.clone(),
@@ -792,6 +1112,9 @@ fn build_snapshot(
             clock: context.clock,
             tunnels: context.tunnels.clone(),
             hard_stop: context.hard_stop.subscribe(),
+            cache: context.cache.clone(),
+            otel: context.otel.clone(),
+            h3_port: context.h3_port.clone(),
         },
         fresh,
     ))
@@ -847,6 +1170,9 @@ mod tests {
             clock: Clock::new(),
             tunnels: Arc::default(),
             hard_stop: watch::channel(false).0,
+            cache: None,
+            otel: None,
+            h3_port: Arc::new(AtomicU16::new(0)),
         }
     }
 
