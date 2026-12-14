@@ -1,10 +1,12 @@
 # Ferrum Edge: a high-performance HTTP reverse proxy in Rust
 
-An asynchronous HTTP reverse proxy in Rust (Tokio, hyper 1, rustls). It routes requests to named
-backend pools over a direct-drive sharded HTTP/1.1 & multiplexed HTTP/2 pool, balances with
-Peak-EWMA and least connections, cuts tail latency with budgeted hedged requests, opens circuits
-on failing backends, mirrors traffic to shadow canary pools with autonomous drift halting, sheds
-overload instead of queueing it, and reloads its configuration atomically without dropping requests.
+An asynchronous HTTP/1.1, HTTP/2 & HTTP/3 reverse proxy in Rust (Tokio, hyper 1, rustls, quinn).
+It routes requests to named backend pools over a direct-drive sharded HTTP/1.1 & multiplexed HTTP/2
+pool, balances with Peak-EWMA and least connections, cuts tail latency with budgeted hedged
+requests, opens circuits on failing backends, mirrors traffic to shadow canary pools with autonomous
+drift halting, discovers backends via DNS/SRV, verifies JWTs with dynamic JWKS key rotation,
+compresses and caches responses, enforces `max_request_body_bytes` (`413`), and reloads its
+configuration atomically without dropping requests.
 
 [![ci](https://github.com/muratwaktas/http-reverse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/muratwaktas/http-reverse-proxy/actions/workflows/ci.yml)
 
@@ -34,7 +36,7 @@ that every result in this README traces back to saved raw output.
 
 ### Action
 
-**Rewrote the core** into 20 focused modules ([docs/DESIGN.md](docs/DESIGN.md)):
+**Rewrote and expanded the core** into focused modules ([docs/DESIGN.md](docs/DESIGN.md); 30 Rust source files in `src/`):
 
 * An immutable routing snapshot swapped atomically (`ArcSwap`) on SIGHUP or an admin call.
   Backend health, circuit state, in-flight counts, counters and warm connection pools carry over
@@ -62,11 +64,13 @@ counter, and moved the access log (16 us of CPU per line through `tracing`'s JSO
 dedicated writer thread. An ablation showed the two per-request timers cost about 10% of
 throughput; they stay, because they are what bounds slow clients and slow upstreams.
 
-**Tested at every level.** 140 tests: unit and property tests (proptest) for the breaker,
-balancer, rate limiter, retry budget and config validation, and integration tests over real
-TCP and TLS sockets for every feature above, including client disconnects, slow uploads, reload
-under load and certificate rotation. A release-mode stress suite crashes a backend under load
-and reloads continuously during traffic. CI runs it all on Linux and macOS with a minimum Rust
+**Tested at every level.** 177 tests (plus 1 doctest): 99 unit and property tests (proptest) for the
+breaker, balancer, rate limiter, retry budget, config validation, compression, cache, PROXY
+protocol, OTLP encoder and security primitives, and 72 integration tests over real TCP, TLS and
+QUIC sockets for every feature above, including HTTP/3, H2 Extended CONNECT WebSockets, DNS/SRV
+discovery, gRPC trailer inspection, dynamic JWKS rotation, `413` body limits, client disconnects,
+slow uploads, reload under load and certificate rotation. A release-mode stress suite (6 `#[ignore]`d
+tests) crashes a backend under load and reloads continuously during traffic. CI runs it all on Linux and macOS with a minimum Rust
 version check, `cargo audit` and a container build. An independent review of the finished code
 found nine more issues (the worst: slow uploads hit the upstream timeout and counted against a
 healthy backend's circuit); all are fixed with regression tests.
@@ -130,8 +134,8 @@ Least connections cut p99 latency by 96% compared with round robin.
 
 ferrum reaches 73% of nginx's throughput at 1 KiB, 85% at 16 KiB and 2.1x at 256 KiB, with about
 a quarter of its memory. It stays within 3-10% of a bare hyper forwarder that has none of its
-features, so the remaining gap to nginx is mostly the HTTP library, not the proxy logic; the next
-lever is a custom upstream connection pool (see [ROADMAP.md](ROADMAP.md)).
+features, so the remaining gap to nginx was mostly the generic client pool—and a custom direct-drive
+upstream connection pool (`src/client.rs`) has since been implemented (see [ROADMAP.md](ROADMAP.md)).
 
 **Not measured:** TLS termination cost, HTTP/2 throughput, scaling past 4 CPUs and real-network
 latency. nginx's `least_conn` ran without a shared `zone`, so it is not compared above.
@@ -239,37 +243,42 @@ scripts/run_stress.sh soak          # 100,000 requests per scenario, ten iterati
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-Integration tests run real TCP (and TLS) servers; nothing in the transport is mocked. They cover
-forwarding and header sanitation, every balancing policy, health and readiness, timeouts, connect
-failures and resets with and without retries, retry budgets, circuit opening and half-open
-recovery, rate limits, pool queues, routing and rewrites, reload (including under load and
-certificate rotation), graceful shutdown and grace deadlines, client-disconnect cancellation,
-slow headers, h2c and TLS with ALPN, mutual TLS both ways, protocol upgrades and SSE streaming.
-The stress suite adds thousands of concurrent requests, overload, 256 KiB payload integrity,
-health churn, a backend crash under load and continuous reloads under load. CI runs all of it on
-Linux and macOS plus an MSRV check, `cargo audit` and a container build.
+Integration tests run real TCP, TLS and QUIC sockets; nothing in the transport is mocked. They cover
+forwarding and header sanitation, every balancing policy (including Peak-EWMA), health and readiness,
+timeouts, connect failures and resets with and without retries, retry budgets, hedged requests,
+circuit opening and half-open recovery, rate limits, pool queues, routing and rewrites, shadow canary
+mirroring and auto-halt, reload (including under load and certificate rotation), graceful shutdown
+and grace deadlines, client-disconnect cancellation, slow headers, `max_request_body_bytes` (`413` on
+both `Content-Length` and chunked streams), h2c and TLS with ALPN, HTTP/3 over QUIC, mutual TLS both
+ways, HTTP/1.1 & RFC 8441 HTTP/2 WebSocket upgrades, SSE streaming, DNS/SRV service discovery, gRPC
+trailer inspection & OTLP export, PROXY protocol v1/v2, IP ACLs, JWT with dynamic JWKS rotation,
+CORS, header rules, streaming compression (`zstd`/`br`/`gzip`) and sharded response caching. The
+stress suite adds thousands of concurrent requests, overload, 256 KiB payload integrity, health
+churn, a backend crash under load and continuous reloads under load. CI runs all of it on Linux
+and macOS plus an MSRV check, `cargo audit` and a container build.
 
 ## Layout
 
 ```
 src/
-  server.rs     listeners, connections, signals, graceful shutdown
-  proxy.rs      the request path: admission, routing, retries, response streaming
-  runtime.rs    snapshots, reload reconciliation, shared state
-  config.rs     configuration model and validation
-  balancer.rs   backend selection        breaker.rs    circuit breaker
-  health.rs     active health checks     retry.rs      retry policy and budget
-  limits.rs     pool queues              ratelimit.rs  GCRA rate limiting
-  headers.rs    hop-by-hop and forwarding headers
-  trace.rs      W3C trace context        accesslog.rs  access-log writer
-  metrics.rs    sharded counters         admin.rs      admin endpoints
-  shadow.rs     canary traffic mirroring and autonomous drift gatekeeper
-  Metrics, telemetry (`otel.rs`), gRPC awareness, admin plane
-  security.rs   IP/CIDR ACLs, JWT verification, CORS, header rules
-  proxy_proto.rs PROXY protocol v1/v2 parser
-  discovery.rs  Dynamic DNS A/AAAA/SRV service discovery
-  compress.rs   Streaming gzip/brotli/zstd encoder   cache.rs   16-shard HTTP cache
-  h3.rs         HTTP/3 over QUIC listener            tls.rs, client.rs, upgrade.rs, body.rs
+  main.rs, lib.rs, error.rs   CLI entrypoint, library exports, typed error hierarchy
+  server.rs     TCP/TLS listeners, PROXY protocol, signals, two-phase graceful shutdown
+  proxy.rs      data path: L7 security, cache, admission, routing, retries, hedging, streaming
+  runtime.rs    immutable snapshots, reload reconciliation, background health/discovery/JWKS tasks
+  config.rs     TOML configuration model, defaults, and strict validation
+  client.rs     direct-drive sharded HTTP/1.1 LIFO ring & lock-free H2 upstream pool
+  h3.rs         HTTP/3 over QUIC downstream listener (`quinn` + `h3`) & `Alt-Svc`
+  balancer.rs   weighted/P2C/least-connections/Peak-EWMA selection  |  breaker.rs  circuit breaker
+  health.rs     active health probes   |  retry.rs  retry policy & budget  |  limits.rs  pool queues
+  ratelimit.rs  GCRA rate limiting     |  shadow.rs canary mirroring & drift gatekeeper
+  discovery.rs  dynamic DNS A/AAAA/SRV discovery  |  tls.rs  rustls server/client & mTLS reload
+  headers.rs    hop-by-hop & forwarding headers   |  upgrade.rs  H1 & RFC 8441 H2 WebSocket bridges
+  body.rs       replay buffer, upload tracker, and `BoundedBody` (`413` enforcement)
+  security.rs   IP/CIDR ACLs, JWT + dynamic JWKS provider, CORS, header rules, admin Bearer auth
+  proxy_proto.rs HAProxy PROXY protocol v1/v2 parser
+  compress.rs   streaming zstd/brotli/gzip encoder  |  cache.rs  16-shard byte-bounded HTTP cache
+  trace.rs      W3C trace context    |  otel.rs  OTLP/HTTP JSON exporter  |  accesslog.rs  JSON logs
+  metrics.rs    sharded counters     |  admin.rs `/_proxy/*` endpoints & Prometheus exposition
 bench/          benchmark scripts, tools and raw results
-deploy/         Kubernetes and Prometheus examples
+deploy/         Kubernetes manifest and Prometheus alert rules
 ```

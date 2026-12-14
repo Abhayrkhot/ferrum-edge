@@ -46,6 +46,7 @@ jobs:
         run: |
           cargo run --quiet -- --check --config proxy.example.toml
           cargo run --quiet -- --check --config examples/multi-pool.toml
+          cargo run --quiet -- --check --config examples/enterprise.toml
 
   msrv:
     runs-on: ubuntu-latest
