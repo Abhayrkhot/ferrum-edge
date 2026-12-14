@@ -8,7 +8,7 @@ drift halting, discovers backends via DNS/SRV, verifies JWTs with dynamic JWKS k
 compresses and caches responses, enforces `max_request_body_bytes` (`413`), and reloads its
 configuration atomically without dropping requests.
 
-[![ci](https://github.com/muratwaktas/http-reverse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/muratwaktas/http-reverse-proxy/actions/workflows/ci.yml)
+[![ci](https://github.com/Abhayrkhot/http-reverse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/Abhayrkhot/http-reverse-proxy/actions/workflows/ci.yml)
 
 ## Project summary (STAR)
 

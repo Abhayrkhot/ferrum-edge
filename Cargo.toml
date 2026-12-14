@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "High-performance Rust HTTP/1.1, HTTP/2 & HTTP/3 reverse proxy with direct-drive adaptive pooling, Peak-EWMA, hedging, shadow canary gatekeeper, dynamic DNS/JWKS, gRPC/OTLP, L7 security, compression & caching"
-repository = "https://github.com/muratwaktas/http-reverse-proxy"
+repository = "https://github.com/Abhayrkhot/http-reverse-proxy"
 readme = "README.md"
 default-run = "ferrum"
 
