@@ -29,6 +29,7 @@ limits).
 | `admin_public_probes` | `true` | yes | keep `/_proxy/live` and `/_proxy/ready` accessible without `admin_bearer_token` |
 | `ip_allow` | `[]` | yes | global IP/CIDR allowlist (`10.0.0.0/8`, `127.0.0.1/32`) |
 | `ip_deny` | `[]` | yes | global IP/CIDR denylist, evaluated before `ip_allow` |
+| `max_request_body_bytes` | unlimited | yes | maximum request body size in bytes (`413 Payload Too Large` on exceed) |
 | `header_read_timeout_ms` | `10000` | no | time to receive complete request headers |
 | `shutdown_delay_ms` | `0` | no | serve while reporting not-ready after SIGTERM |
 | `shutdown_grace_period_ms` | `30000` | no | time allowed for in-flight requests to finish |
@@ -180,11 +181,12 @@ request goes to the pool named `default` (or the only pool).
 | `rate_limit` | none | `{ requests_per_second = 100.0, burst = 200, key = "client_ip" }` |
 | `shadow` | none | asynchronous traffic mirroring with autonomous canary drift halting |
 | `ip_allow`, `ip_deny` | `[]` | per-route IP/CIDR allowlist and denylist |
-| `jwt` | none | JWT verification (`HS*`/`RS*`/`ES*`) and `claims_to_headers` forwarding |
+| `jwt` | none | JWT verification (`HS*`/`RS*`/`ES*`, local key or dynamic `jwks_url` with `jwks_refresh_secs`/`jwks_ca_file`) and `claims_to_headers` forwarding |
 | `cors` | none | CORS `OPTIONS` preflight handling and response headers |
 | `request_headers`, `response_headers` | none | header `set`, `add`, and `remove` mutations |
 | `compression` | global's | override `{ enabled, min_bytes, level }` per route |
 | `cache` | global's | override `{ enabled, default_ttl_secs }` per route |
+| `max_request_body_bytes` | global's | override maximum allowed request body size in bytes (`413`) |
 
 ### `[routes.shadow]`
 

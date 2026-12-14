@@ -163,6 +163,8 @@ impl StatusCounters {
 pub(crate) struct RouteMetrics {
     pub responses: StatusCounters,
     pub duration: Histogram,
+    pub jwks_refreshes_ok: AtomicU64,
+    pub jwks_refreshes_failed: AtomicU64,
 }
 
 /// Why a retry was attempted.
@@ -263,10 +265,11 @@ pub(crate) enum Reject {
     BadRequest = 6,
     Forbidden = 7,
     Unauthorized = 8,
+    PayloadTooLarge = 9,
 }
 
 impl Reject {
-    pub const ALL: [(Self, &'static str); 9] = [
+    pub const ALL: [(Self, &'static str); 10] = [
         (Self::GlobalOverload, "global_overload"),
         (Self::PoolQueueFull, "pool_queue_full"),
         (Self::PoolQueueTimeout, "pool_queue_timeout"),
@@ -276,6 +279,7 @@ impl Reject {
         (Self::BadRequest, "bad_request"),
         (Self::Forbidden, "forbidden"),
         (Self::Unauthorized, "unauthorized"),
+        (Self::PayloadTooLarge, "payload_too_large"),
     ];
 }
 
@@ -302,7 +306,7 @@ pub(crate) struct GlobalMetrics {
     pub requests: Counter,
     /// Admitted requests in flight. Also the global admission counter, so it must be exact.
     pub inflight: AtomicI64,
-    pub rejected: Sharded<9>,
+    pub rejected: Sharded<{ Reject::ALL.len() }>,
     pub connections_total: AtomicU64,
     pub connections_active: AtomicI64,
     pub tls_handshake_failures: AtomicU64,

@@ -1089,6 +1089,321 @@ fn futures_util_or_vec_stream(
     tokio_stream::iter(items)
 }
 
+#[tokio::test]
+async fn request_body_limit_enforces_413_on_content_length_and_streamed_chunks() {
+    let post_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_hits_srv = post_hits.clone();
+    let upstream = TestUpstream::start(move |req, _n| {
+        let post_hits_srv = post_hits_srv.clone();
+        async move {
+            if req.method() == hyper::Method::POST {
+                post_hits_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let collected = BodyExt::collect(req.into_body()).await.unwrap().to_bytes();
+            Response::new(box_full(collected))
+        }
+    })
+    .await;
+
+    let upstream_url = upstream.url();
+    let proxy = RunningProxy::start_from_toml(
+        |data, admin| {
+            format!(
+                r#"
+listen = "{data}"
+admin_listen = "{admin}"
+max_request_body_bytes = 128
+
+[[pools]]
+name = "app"
+backends = [{{ url = "{upstream_url}" }}]
+
+[[routes]]
+pool = "app"
+max_request_body_bytes = 64
+"#
+            )
+        },
+        None,
+    )
+    .await;
+
+    // 1) Content-Length over route limit (64) is fast-rejected with 413 without hitting upstream.
+    let stream1 = tokio::net::TcpStream::connect(proxy.data_addr)
+        .await
+        .unwrap();
+    let (mut sender1, conn1) = hyper::client::conn::http1::handshake(TokioIo::new(stream1))
+        .await
+        .unwrap();
+    tokio::spawn(conn1);
+
+    let r1 = sender1
+        .send_request(
+            Request::post("/upload")
+                .header("host", "localhost")
+                .body(box_full(vec![b'a'; 65]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        post_hits.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "Content-Length > limit must reject before touching upstream"
+    );
+
+    // 2) Chunked streaming body without Content-Length exceeding 64 bytes yields 413 mid-stream.
+    let stream2 = tokio::net::TcpStream::connect(proxy.data_addr)
+        .await
+        .unwrap();
+    let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(stream2))
+        .await
+        .unwrap();
+    tokio::spawn(conn2);
+
+    let chunked_body = StreamBody::new(futures_util_or_vec_stream(vec![
+        Ok(Frame::data(Bytes::from(vec![b'b'; 30]))),
+        Ok(Frame::data(Bytes::from(vec![b'c'; 30]))),
+        Ok(Frame::data(Bytes::from(vec![b'd'; 30]))),
+    ]))
+    .boxed();
+    let r2 = sender2
+        .send_request(
+            Request::post("/stream-upload")
+                .header("host", "localhost")
+                .body(chunked_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3) Request exactly at the 64-byte route limit succeeds and circuit stays closed.
+    let stream3 = tokio::net::TcpStream::connect(proxy.data_addr)
+        .await
+        .unwrap();
+    let (mut sender3, conn3) = hyper::client::conn::http1::handshake(TokioIo::new(stream3))
+        .await
+        .unwrap();
+    tokio::spawn(conn3);
+
+    let r3 = sender3
+        .send_request(
+            Request::post("/ok")
+                .header("host", "localhost")
+                .body(box_full(vec![b'z'; 64]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let r3_bytes = BodyExt::collect(r3.into_body()).await.unwrap().to_bytes();
+    assert_eq!(r3_bytes.len(), 64);
+
+    let (_, metrics) = proxy.admin_get("/_proxy/metrics", None).await;
+    assert!(
+        metrics.contains("ferrum_rejected_total{reason=\"payload_too_large\"} 2"),
+        "expected 2 payload_too_large rejections in metrics:\n{metrics}"
+    );
+    let (_, status) = proxy.admin_get("/_proxy/status", None).await;
+    assert!(
+        status.contains("\"breaker\":\"closed\""),
+        "payload_too_large must not open backend circuit breaker:\n{status}"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_jwks_verifies_rotates_keys_and_tracks_metrics() {
+    use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
+    use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
+
+    fn make_ec_jwk(kid: &str) -> (EncodingKey, Jwk) {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let enc = EncodingKey::from_ec_pem(kp.serialize_pem().as_bytes()).unwrap();
+        let dec = DecodingKey::from_ec_pem(kp.public_key_pem().as_bytes()).unwrap();
+        let mut jwk = Jwk::from_decoding_key(&dec, Some(Algorithm::ES256)).unwrap();
+        jwk.common.key_id = Some(kid.to_string());
+        jwk.common.public_key_use = Some(PublicKeyUse::Signature);
+        (enc, jwk)
+    }
+
+    fn sign_token(enc: &EncodingKey, kid: &str, sub: &str) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(kid.to_string());
+        let claims = serde_json::json!({
+            "sub": sub,
+            "iss": "https://auth.example",
+            "aud": "api",
+            "exp": 4_000_000_000_u64,
+        });
+        jsonwebtoken::encode(&header, &claims, enc).unwrap()
+    }
+
+    let (enc1, jwk1) = make_ec_jwk("k1");
+    let (enc2, jwk2) = make_ec_jwk("k2");
+    let (enc3, _) = make_ec_jwk("k3");
+
+    let jwks_body = std::sync::Arc::new(std::sync::RwLock::new(
+        serde_json::to_string(&JwkSet { keys: vec![jwk1] }).unwrap(),
+    ));
+    let jwks_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let jwks_body_srv = jwks_body.clone();
+    let jwks_hits_srv = jwks_hits.clone();
+    let jwks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = jwks_listener.accept().await else {
+                break;
+            };
+            let body_ref = jwks_body_srv.clone();
+            let hits_ref = jwks_hits_srv.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |_req| {
+                    let body_ref = body_ref.clone();
+                    let hits_ref = hits_ref.clone();
+                    async move {
+                        hits_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let payload = body_ref.read().unwrap().clone();
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(box_full(payload))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let upstream = TestUpstream::start(|req, _n| async move {
+        let user = req
+            .headers()
+            .get("x-user")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("missing")
+            .to_string();
+        Response::new(box_full(user))
+    })
+    .await;
+
+    let upstream_url = upstream.url();
+    let jwks_url = format!("http://{jwks_addr}/.well-known/jwks.json");
+    let proxy = RunningProxy::start_from_toml(
+        |data, admin| {
+            format!(
+                r#"
+listen = "{data}"
+admin_listen = "{admin}"
+
+[[pools]]
+name = "api"
+backends = [{{ url = "{upstream_url}" }}]
+
+[[routes]]
+pool = "api"
+
+[routes.jwt]
+algorithm = "ES256"
+jwks_url = "{jwks_url}"
+jwks_refresh_secs = 300
+issuers = ["https://auth.example"]
+audiences = ["api"]
+claims_to_headers = {{ sub = "x-user" }}
+"#
+            )
+        },
+        None,
+    )
+    .await;
+
+    // 1) Initial key k1 warmed at startup passes verification and injects claim header.
+    let tok1 = sign_token(&enc1, "k1", "alice");
+    let stream1 = tokio::net::TcpStream::connect(proxy.data_addr)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream1))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+
+    let r1 = sender
+        .send_request(
+            Request::get("/me")
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {tok1}"))
+                .body(box_full(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        BodyExt::collect(r1.into_body()).await.unwrap().to_bytes(),
+        Bytes::from_static(b"alice")
+    );
+    let hits_after_k1 = jwks_hits.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(hits_after_k1 >= 1, "expected JWKS startup warm fetch");
+
+    // 2) Rotate JWKS endpoint to serve k2; request with kid="k2" triggers refresh_on_miss seamlessly.
+    *jwks_body.write().unwrap() = serde_json::to_string(&JwkSet { keys: vec![jwk2] }).unwrap();
+    let tok2 = sign_token(&enc2, "k2", "bob");
+    let r2 = sender
+        .send_request(
+            Request::get("/me")
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {tok2}"))
+                .body(box_full(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        BodyExt::collect(r2.into_body()).await.unwrap().to_bytes(),
+        Bytes::from_static(b"bob")
+    );
+    let hits_after_k2 = jwks_hits.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        hits_after_k2 > hits_after_k1,
+        "expected refresh_on_miss fetch"
+    );
+
+    // 3) Repeated unknown kid="k3" returns 401 and hits the 5s DoS cooldown (no extra upstream JWKS fetches).
+    let tok3 = sign_token(&enc3, "k3", "eve");
+    for _ in 0..2 {
+        let r3 = sender
+            .send_request(
+                Request::get("/me")
+                    .header("host", "localhost")
+                    .header("authorization", format!("Bearer {tok3}"))
+                    .body(box_full(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        jwks_hits.load(std::sync::atomic::Ordering::Relaxed),
+        hits_after_k2,
+        "unknown kid must honor 5s refresh_on_miss cooldown"
+    );
+
+    let (_, metrics) = proxy.admin_get("/_proxy/metrics", None).await;
+    assert!(
+        metrics.contains("ferrum_jwks_refreshes_total{route=\"route-0\",result=\"success\"} 2"),
+        "expected 2 successful JWKS refreshes (startup + k2 rotation):\n{metrics}"
+    );
+}
+
 /// Builds a minimal RFC 1035 / RFC 2782 DNS response containing one SRV answer (`target: "localhost"`,
 /// `port`, `weight`) plus an A additional record for `localhost` -> `127.0.0.1` with TTL=1s.
 fn build_mock_srv_response(query: &[u8], port: u16, ttl_secs: u32) -> Vec<u8> {

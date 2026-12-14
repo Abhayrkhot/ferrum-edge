@@ -54,7 +54,7 @@ constant time); `/_proxy/live` and `/_proxy/ready` stay unauthenticated when
 |---|---|---|
 | `ferrum_requests_total` | counter | |
 | `ferrum_inflight_requests`, `ferrum_available_capacity` | gauge | |
-| `ferrum_rejected_total` | counter | `reason`: `global_overload`, `pool_queue_full`, `pool_queue_timeout`, `rate_limited`, `no_route`, `no_healthy_backend`, `bad_request`, `forbidden`, `unauthorized` |
+| `ferrum_rejected_total` | counter | `reason`: `global_overload`, `pool_queue_full`, `pool_queue_timeout`, `rate_limited`, `no_route`, `no_healthy_backend`, `bad_request`, `forbidden`, `unauthorized`, `payload_too_large` |
 | `ferrum_route_responses_total` | counter | `route`, `code` (`1xx`..`5xx`) |
 | `ferrum_route_request_duration_seconds` | histogram | `route` (arrival to last body byte) |
 | `ferrum_backend_requests_total` | counter | `pool`, `backend`, `outcome`: `success`, `http_5xx`, `connect_error`, `reset`, `timeout` |
@@ -79,6 +79,7 @@ constant time); `/_proxy/live` and `/_proxy/ready` stay unauthenticated when
 | `ferrum_cache_entries`, `ferrum_cache_used_bytes` | gauge | |
 | `ferrum_grpc_responses_total` | counter | `code` (`0`..`16`) |
 | `ferrum_pool_discovery_refreshes_total` | counter | `pool`, `result` |
+| `ferrum_jwks_refreshes_total` | counter | `route`, `result` |
 | `ferrum_otel_spans_total`, `ferrum_otel_export_errors_total` | counter | `state`: `queued`, `exported`, `dropped` |
 | `ferrum_tls_handshake_failures_total` | counter | |
 | `ferrum_upgrades_total`, `ferrum_upgrades_active` | counter, gauge | |

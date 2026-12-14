@@ -71,6 +71,9 @@ pub struct Config {
     /// Global client IP/CIDR denylist, evaluated before `ip_allow`.
     #[serde(default)]
     pub ip_deny: Vec<String>,
+    /// Maximum allowed request body size in bytes (`413 Payload Too Large` on exceed).
+    #[serde(default)]
+    pub max_request_body_bytes: Option<usize>,
     /// Time a client has to send complete request headers (slowloris protection).
     #[serde(default = "default_header_read_timeout_ms")]
     pub header_read_timeout_ms: u64,
@@ -308,6 +311,8 @@ pub struct RouteConfig {
     pub response_headers: Option<HeaderMutationConfig>,
     pub compression: Option<CompressionConfig>,
     pub cache: Option<RouteCacheConfig>,
+    /// Overrides top-level `max_request_body_bytes` for this route.
+    pub max_request_body_bytes: Option<usize>,
 }
 
 /// DNS service discovery configuration for a pool.
@@ -357,6 +362,9 @@ pub struct JwtConfig {
     pub algorithm: String,
     pub secret: Option<String>,
     pub public_key_file: Option<PathBuf>,
+    pub jwks_url: Option<String>,
+    pub jwks_refresh_secs: Option<u64>,
+    pub jwks_ca_file: Option<PathBuf>,
     #[serde(default)]
     pub issuers: Vec<String>,
     #[serde(default)]
@@ -547,6 +555,7 @@ pub mod defaults {
     pub const TELEMETRY_FLUSH_INTERVAL_MS: u64 = 1_000;
     pub const TELEMETRY_MAX_QUEUE_SIZE: usize = 4_096;
     pub const JWT_LEEWAY_SECS: u64 = 60;
+    pub const JWKS_REFRESH_SECS: u64 = 300;
     pub const COMPRESSION_MIN_BYTES: usize = 1_024;
     pub const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
     pub const CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -567,6 +576,7 @@ pub(crate) struct Resolved {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlobalSettings {
     pub max_concurrent_requests: usize,
+    pub max_request_body_bytes: Option<usize>,
     pub trust_forwarded_headers: bool,
     pub access_log: bool,
     pub admin_bearer_token: Option<String>,
@@ -646,6 +656,11 @@ pub(crate) enum JwtAlgorithm {
 pub(crate) enum JwtKeySpec {
     Hmac(String),
     Pem(Vec<u8>),
+    Jwks {
+        url: String,
+        refresh_interval: Duration,
+        ca_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -797,6 +812,7 @@ pub(crate) struct ResolvedRoute {
     pub response_headers: Option<HeaderMutationSpec>,
     pub compression: CompressionSpec,
     pub cache: RouteCacheSpec,
+    pub max_request_body_bytes: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1019,6 +1035,7 @@ impl Config {
             routes,
             global: GlobalSettings {
                 max_concurrent_requests: self.max_concurrent_requests,
+                max_request_body_bytes: self.max_request_body_bytes,
                 trust_forwarded_headers: self.trust_forwarded_headers,
                 access_log: self.access_log,
                 admin_bearer_token,
@@ -1069,6 +1086,7 @@ impl Config {
                     enabled: global_cache.enabled,
                     default_ttl: global_cache.default_ttl,
                 },
+                max_request_body_bytes: self.max_request_body_bytes,
             }]);
         }
         let mut names = HashSet::new();
@@ -1202,6 +1220,9 @@ impl Config {
                 response_headers,
                 compression,
                 cache,
+                max_request_body_bytes: route
+                    .max_request_body_bytes
+                    .or(self.max_request_body_bytes),
             });
         }
         Ok(routes)
@@ -1695,11 +1716,25 @@ fn resolve_jwt(route: &str, cfg: &JwtConfig) -> ProxyResult<JwtSpec> {
             return Err(invalid(format!("unsupported JWT algorithm {other:?}")));
         }
     };
-    let key = match alg {
-        JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512 => {
+    let is_hmac = matches!(
+        alg,
+        JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512
+    );
+    let key = match (is_hmac, &cfg.jwks_url) {
+        (true, Some(_)) => {
+            return Err(invalid(
+                "HMAC algorithm requires `secret`, not `jwks_url`".into(),
+            ));
+        }
+        (true, None) => {
             if cfg.public_key_file.is_some() {
                 return Err(invalid(
                     "HMAC algorithm requires `secret`, not `public_key_file`".into(),
+                ));
+            }
+            if cfg.jwks_ca_file.is_some() || cfg.jwks_refresh_secs.is_some() {
+                return Err(invalid(
+                    "jwks_ca_file and jwks_refresh_secs require `jwks_url`".into(),
                 ));
             }
             let secret = cfg
@@ -1709,16 +1744,54 @@ fn resolve_jwt(route: &str, cfg: &JwtConfig) -> ProxyResult<JwtSpec> {
                 .ok_or_else(|| invalid("HMAC JWT requires a non-empty `secret`".into()))?;
             JwtKeySpec::Hmac(secret.to_owned())
         }
-        _ => {
+        (false, Some(raw_url)) => {
+            if cfg.secret.is_some() || cfg.public_key_file.is_some() {
+                return Err(invalid(
+                    "jwks_url cannot be combined with `secret` or `public_key_file`".into(),
+                ));
+            }
+            let trimmed = raw_url.trim();
+            let uri: Uri = trimmed
+                .parse()
+                .map_err(|e| invalid(format!("invalid jwks_url {trimmed:?}: {e}")))?;
+            let scheme = uri
+                .scheme_str()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if scheme != "http" && scheme != "https" {
+                return Err(invalid(format!(
+                    "jwks_url must use http or https, got {trimmed:?}"
+                )));
+            }
+            if uri.authority().is_none() {
+                return Err(invalid(format!(
+                    "jwks_url must include host/port: {trimmed:?}"
+                )));
+            }
+            let refresh_secs = cfg.jwks_refresh_secs.unwrap_or(defaults::JWKS_REFRESH_SECS);
+            if refresh_secs < 5 {
+                return Err(invalid("jwks_refresh_secs must be at least 5".into()));
+            }
+            JwtKeySpec::Jwks {
+                url: trimmed.to_owned(),
+                refresh_interval: Duration::from_secs(refresh_secs),
+                ca_file: cfg.jwks_ca_file.clone(),
+            }
+        }
+        (false, None) => {
             if cfg.secret.is_some() {
                 return Err(invalid(
                     "asymmetric JWT requires `public_key_file`, not `secret`".into(),
                 ));
             }
-            let path = cfg
-                .public_key_file
-                .as_ref()
-                .ok_or_else(|| invalid("asymmetric JWT requires `public_key_file`".into()))?;
+            if cfg.jwks_ca_file.is_some() || cfg.jwks_refresh_secs.is_some() {
+                return Err(invalid(
+                    "jwks_ca_file and jwks_refresh_secs require `jwks_url`".into(),
+                ));
+            }
+            let path = cfg.public_key_file.as_ref().ok_or_else(|| {
+                invalid("asymmetric JWT requires `public_key_file` or `jwks_url`".into())
+            })?;
             let pem = std::fs::read(path).map_err(|e| {
                 invalid(format!(
                     "failed to read public_key_file {}: {e}",
@@ -2458,6 +2531,34 @@ mod tests {
                     "{base}{BACKENDS}[cache]\nenabled = true\nmax_bytes = 100\nmax_entry_bytes = 200\n"
                 ),
                 |e| matches!(e, ProxyError::InvalidCache { .. }),
+            ),
+            (
+                "jwks_url rejects hmac algorithm",
+                format!(
+                    "{base}{BACKENDS}[[routes]]\n[routes.jwt]\nalgorithm = 'HS256'\njwks_url = 'https://auth.example/.well-known/jwks.json'\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidSecurity { .. }),
+            ),
+            (
+                "jwks_url cannot combine with secret",
+                format!(
+                    "{base}{BACKENDS}[[routes]]\n[routes.jwt]\nalgorithm = 'RS256'\njwks_url = 'https://auth.example/jwks.json'\nsecret = 'nope'\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidSecurity { .. }),
+            ),
+            (
+                "jwks_refresh_secs below minimum rejected",
+                format!(
+                    "{base}{BACKENDS}[[routes]]\n[routes.jwt]\nalgorithm = 'ES256'\njwks_url = 'https://auth.example/jwks.json'\njwks_refresh_secs = 2\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidSecurity { .. }),
+            ),
+            (
+                "jwks_url requires http or https",
+                format!(
+                    "{base}{BACKENDS}[[routes]]\n[routes.jwt]\nalgorithm = 'ES256'\njwks_url = 'ftp://auth.example/jwks.json'\n"
+                ),
+                |e| matches!(e, ProxyError::InvalidSecurity { .. }),
             ),
         ];
         for (name, text, expected) in cases {

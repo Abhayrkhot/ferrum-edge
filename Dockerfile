@@ -14,7 +14,7 @@ RUN cargo build --release --locked
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/ferrum /usr/local/bin/ferrum
 COPY proxy.example.toml /etc/ferrum/proxy.toml
-EXPOSE 8080 9090
+EXPOSE 8080 8443/tcp 8443/udp 9090
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/ferrum"]
 CMD ["--config", "/etc/ferrum/proxy.toml"]

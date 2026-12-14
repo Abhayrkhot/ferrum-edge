@@ -888,5 +888,30 @@ pub(crate) fn render_metrics(shared: &Shared) -> String {
         "ferrum_otel_export_errors_total {}",
         m.otel_export_errors.load(Ordering::Relaxed)
     );
+    family(
+        &mut out,
+        "ferrum_jwks_refreshes_total",
+        "counter",
+        "Dynamic JWKS refreshes by route and result.",
+    );
+    for route in &snapshot.routes {
+        if route
+            .jwt
+            .as_ref()
+            .is_some_and(|jwt| jwt.jwks_provider().is_some())
+        {
+            let name = escape_label(&route.name);
+            let _ = writeln!(
+                out,
+                "ferrum_jwks_refreshes_total{{route=\"{name}\",result=\"success\"}} {}",
+                route.metrics.jwks_refreshes_ok.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "ferrum_jwks_refreshes_total{{route=\"{name}\",result=\"failure\"}} {}",
+                route.metrics.jwks_refreshes_failed.load(Ordering::Relaxed)
+            );
+        }
+    }
     out
 }

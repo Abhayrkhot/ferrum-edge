@@ -14,9 +14,10 @@
   `ferrum_grpc_responses_total`, passive breaker feedback, and `RetryOn::GrpcUnavailable`) plus
   a non-blocking batched OTLP/HTTP JSON trace exporter (`[telemetry]`).
 - Edge L7 security and transport features: HAProxy PROXY protocol v1/v2 parser, global/route
-  IP/CIDR ACLs (`ipnet`), route-level JWT verification (`HS*`/`RS*`/`ES*`) with `claims_to_headers`,
-  CORS preflight & response policies, request/response header transforms, and constant-time Bearer
-  auth for the admin API.
+  IP/CIDR ACLs (`ipnet`), route-level JWT verification (`HS*`/`RS*`/`ES*` + dynamic `jwks_url`
+  key rotation & `kid`-miss singleflight refresh) with `claims_to_headers`, CORS preflight &
+  response policies, request/response header transforms, `max_request_body_bytes` (`413 Payload Too
+  Large`), and constant-time Bearer auth for the admin API.
 - Streaming response compression (`zstd`, `br`, `gzip` with `Accept-Encoding` `q=` negotiation) and a
   16-shard byte-bounded canonical HTTP response cache (`Cache-Control`, `Vary`, `ETag` `304`, and
   `POST /_proxy/cache/purge`).

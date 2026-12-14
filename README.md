@@ -170,7 +170,8 @@ latency. nginx's `least_conn` ran without a shared `zone`, so it is not compared
   WebSocket over HTTP/1.1 and HTTP/2 (`RFC 8441` Extended `CONNECT`) bridging
 * Dynamic DNS A/AAAA/SRV service discovery, full gRPC trailer inspection (`grpc_unavailable`
   retries), non-blocking OTLP/HTTP trace span export, streaming `zstd`/`br`/`gzip` compression,
-  16-shard byte-bounded HTTP cache, PROXY protocol v1/v2, IP/CIDR ACLs, JWT auth, CORS and header rules
+  16-shard byte-bounded HTTP cache, PROXY protocol v1/v2, IP/CIDR ACLs, JWT auth with dynamic
+  `jwks_url` key rotation, CORS, header rules, and bounded `max_request_body_bytes` (`413`) enforcement
 * rustls everywhere: downstream TLS with certificate reload and optional client-cert auth,
   HTTPS upstreams with custom CAs and mutual TLS (including rotated upstream cert reload)
 * WebSocket-style protocol upgrades, streaming bodies with backpressure, client disconnects

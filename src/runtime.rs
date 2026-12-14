@@ -222,12 +222,13 @@ pub(crate) struct Route {
     pub shadow: Option<ShadowRoute>,
     pub ip_allow: Vec<ipnet::IpNet>,
     pub ip_deny: Vec<ipnet::IpNet>,
-    pub jwt: Option<RouteJwtValidator>,
+    pub jwt: Option<Arc<RouteJwtValidator>>,
     pub cors: Option<crate::config::CorsSpec>,
     pub request_headers: Option<crate::config::HeaderMutationSpec>,
     pub response_headers: Option<crate::config::HeaderMutationSpec>,
     pub compression: crate::config::CompressionSpec,
     pub cache: RouteCacheSpec,
+    pub max_request_body_bytes: Option<usize>,
     pub pool: Arc<Pool>,
     pub metrics: Arc<RouteMetrics>,
     spec: ResolvedRoute,
@@ -457,6 +458,7 @@ pub(crate) struct Shared {
     reload_lock: tokio::sync::Mutex<()>,
     health_stop: Mutex<Option<watch::Sender<bool>>>,
     discovery_stop: Mutex<Option<watch::Sender<bool>>>,
+    jwks_stop: Mutex<Option<watch::Sender<bool>>>,
     discovery_resolver: Mutex<Option<TokioResolver>>,
     current_resolved: Mutex<Resolved>,
     discovered_backends: Mutex<HashMap<String, Vec<ResolvedBackend>>>,
@@ -539,6 +541,7 @@ impl Shared {
         };
         let (snapshot, fresh) = build_snapshot(&resolved, None, &mut registry, &context, 1)?;
         health::probe_fresh(&fresh).await;
+        warm_jwks(&snapshot.routes).await;
 
         let shared = Arc::new(Self {
             snapshot: ArcSwap::from_pointee(snapshot),
@@ -557,6 +560,7 @@ impl Shared {
             reload_lock: tokio::sync::Mutex::new(()),
             health_stop: Mutex::new(None),
             discovery_stop: Mutex::new(None),
+            jwks_stop: Mutex::new(None),
             discovery_resolver: Mutex::new(resolver),
             current_resolved: Mutex::new(resolved),
             discovered_backends: Mutex::new(discovered_backends),
@@ -568,6 +572,7 @@ impl Shared {
         });
         shared.restart_health_checks();
         shared.restart_discovery();
+        shared.restart_jwks();
         Ok(shared)
     }
 
@@ -628,6 +633,14 @@ impl Shared {
         }
         if let Some(stop) = self
             .discovery_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            stop.send_replace(true);
+        }
+        if let Some(stop) = self
+            .jwks_stop
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -706,6 +719,7 @@ impl Shared {
             )?
         };
         health::probe_fresh(&fresh).await;
+        warm_jwks(&snapshot.routes).await;
         if let (Some(current), Some(next)) = (&self.tls, tls) {
             current.store(next);
         }
@@ -726,7 +740,25 @@ impl Shared {
         self.generation.store(generation, Ordering::Release);
         self.restart_health_checks();
         self.restart_discovery();
+        self.restart_jwks();
         Ok(generation)
+    }
+
+    fn restart_jwks(&self) {
+        let (stop, receiver) = watch::channel(false);
+        let previous = self
+            .jwks_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(stop);
+        if let Some(previous) = previous {
+            previous.send_replace(true);
+        }
+        if *self.shutdown.borrow() {
+            return;
+        }
+        let routes = &self.snapshot.load().routes;
+        let _ = crate::security::spawn_jwks_workers(routes, receiver);
     }
 
     fn reconcile_cache_and_otel(&self, global: &GlobalSettings) {
@@ -1060,11 +1092,17 @@ fn build_snapshot(
             }
             None => None,
         };
-        let jwt = spec
-            .jwt
-            .as_ref()
-            .map(|jwt_spec| RouteJwtValidator::from_spec(&spec.name, jwt_spec))
-            .transpose()?;
+        let jwt = match (&spec.jwt, old) {
+            (Some(jwt_spec), Some(prev)) if prev.spec.jwt.as_ref() == Some(jwt_spec) => {
+                prev.jwt.clone()
+            }
+            (Some(jwt_spec), _) => Some(Arc::new(RouteJwtValidator::from_spec(
+                &spec.name,
+                jwt_spec,
+                metrics.clone(),
+            )?)),
+            (None, _) => None,
+        };
         routes.push(Arc::new(Route {
             name: spec.name.as_str().into(),
             host: spec.host.clone(),
@@ -1083,6 +1121,7 @@ fn build_snapshot(
             response_headers: spec.response_headers.clone(),
             compression: spec.compression,
             cache: spec.cache,
+            max_request_body_bytes: spec.max_request_body_bytes,
             pool,
             metrics,
             spec: spec.clone(),
@@ -1125,6 +1164,19 @@ fn adopt_limiter(limits: Option<&PoolLimits>, old: Option<&Arc<Pool>>) -> Option
     match old.and_then(|pool| pool.limiter.as_ref()) {
         Some(existing) if existing.limits() == limits => Some(existing.clone()),
         _ => Some(Arc::new(PoolLimiter::new(limits.clone()))),
+    }
+}
+
+async fn warm_jwks(routes: &[Arc<Route>]) {
+    for route in routes {
+        if let Some(jwt) = &route.jwt
+            && let Some(provider) = jwt.jwks_provider()
+            && let Err(err) = tokio::time::timeout(Duration::from_secs(2), provider.refresh_once())
+                .await
+                .unwrap_or_else(|_| Err("initial JWKS fetch timed out".into()))
+        {
+            warn!(route = %route.name, %err, "initial JWKS fetch failed; will retry on request or background interval");
+        }
     }
 }
 

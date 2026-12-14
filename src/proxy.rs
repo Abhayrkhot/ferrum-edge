@@ -42,8 +42,8 @@ use crate::{
     accesslog,
     balancer::Selection,
     body::{
-        BodyObserver, BoxError, GuardedBody, ProxyBody, TrackedBody, UploadProgress, UploadState,
-        empty, full,
+        BodyObserver, BoundedBody, BoxError, GuardedBody, ProxyBody, TrackedBody, UploadProgress,
+        UploadState, empty, full,
     },
     breaker::{Breaker, Ticket},
     cache::{self, CacheKey, RequestCacheMode, ResponseCache, TeeCacheBody},
@@ -177,7 +177,7 @@ where
     }
 
     if let Some(jwt) = &route.jwt {
-        match jwt.authenticate(req.headers()) {
+        match jwt.authenticate(req.headers()).await {
             Ok(claim_headers) => {
                 for (name, val) in claim_headers {
                     req.headers_mut().insert(name, val);
@@ -462,6 +462,17 @@ where
     };
     let timeout = route.timeout.unwrap_or(settings.request_timeout);
 
+    if let Some(max_body) = route.max_request_body_bytes
+        && content_length(&parts.headers).is_some_and(|len| len > max_body as u64)
+    {
+        metrics.reject(Reject::PayloadTooLarge);
+        return ex.local(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large\n",
+            None,
+        );
+    }
+
     let mut max_attempts = if downstream_upgrade.is_some() {
         1
     } else {
@@ -492,10 +503,12 @@ where
     } else {
         // An unbounded or large body is streamed with backpressure and cannot be replayed.
         max_attempts = 1;
-        Outbound::Streaming(
-            Some(body.map_err(Into::into).boxed_unsync()),
-            UploadProgress::new(),
-        )
+        let progress = UploadProgress::new();
+        let streamed = match route.max_request_body_bytes {
+            Some(max_bytes) => BoundedBody::new(body, progress.clone(), max_bytes).boxed_unsync(),
+            None => body.map_err(Into::into).boxed_unsync(),
+        };
+        Outbound::Streaming(Some(streamed), progress)
     };
     let upload = outbound.progress();
 
@@ -624,6 +637,17 @@ where
             Some(progress) => match await_upload(&mut pending, progress, timeout).await {
                 Upload::Responded(output) => Some(output),
                 Upload::Sent => time::timeout(timeout, &mut pending).await.ok(),
+                Upload::PayloadTooLarge => {
+                    drop(ticket);
+                    backend.active.fetch_sub(1, Ordering::Relaxed);
+                    ex.active = None;
+                    metrics.reject(Reject::PayloadTooLarge);
+                    return ex.local(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body too large\n",
+                        None,
+                    );
+                }
                 Upload::Stalled | Upload::ClientFailed => {
                     let stalled = progress.state() == UploadState::Sending;
                     drop(ticket);
@@ -744,16 +768,30 @@ where
                 }
             }
             Some(Err(error)) => {
-                if upload
-                    .as_ref()
-                    .is_some_and(|progress| progress.state() == UploadState::Failed)
-                {
-                    // The client's body failed, not the backend.
-                    drop(ticket);
-                    backend.active.fetch_sub(1, Ordering::Relaxed);
-                    ex.active = None;
-                    metrics.reject(Reject::BadRequest);
-                    return ex.local(StatusCode::BAD_REQUEST, "request body interrupted\n", None);
+                if let Some(progress) = upload.as_ref() {
+                    if progress.state() == UploadState::PayloadTooLarge {
+                        drop(ticket);
+                        backend.active.fetch_sub(1, Ordering::Relaxed);
+                        ex.active = None;
+                        metrics.reject(Reject::PayloadTooLarge);
+                        return ex.local(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "request body too large\n",
+                            None,
+                        );
+                    }
+                    if progress.state() == UploadState::Failed {
+                        // The client's body failed, not the backend.
+                        drop(ticket);
+                        backend.active.fetch_sub(1, Ordering::Relaxed);
+                        ex.active = None;
+                        metrics.reject(Reject::BadRequest);
+                        return ex.local(
+                            StatusCode::BAD_REQUEST,
+                            "request body interrupted\n",
+                            None,
+                        );
+                    }
                 }
                 let connect = error.is_connect();
                 backend.metrics.record(if connect {
@@ -848,6 +886,8 @@ enum Upload<T> {
     Stalled,
     /// The client's body ended in an error.
     ClientFailed,
+    /// The streamed body exceeded `max_request_body_bytes`.
+    PayloadTooLarge,
 }
 
 /// Waits for a streamed upload to finish, resetting the idle timeout on every chunk.
@@ -866,6 +906,7 @@ where
         match progress.state() {
             UploadState::Sent => return Upload::Sent,
             UploadState::Failed => return Upload::ClientFailed,
+            UploadState::PayloadTooLarge => return Upload::PayloadTooLarge,
             UploadState::Sending => {}
         }
         let chunks = progress.chunks();
