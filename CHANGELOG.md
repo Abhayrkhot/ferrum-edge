@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Custom direct-drive upstream connection pool (`hyper::client::conn::{http1, http2}`) with a
+  16-way thread-sharded HTTP/1.1 LIFO idle ring, `ArcSwapOption` HTTP/2 multiplexing and
+  `protocol = "adaptive"` (TLS ALPN negotiation with automatic HTTP/1.1 fallback for upgrades).
+- Lock-free `peak_ewma` load-balancing policy (`ewma_decay_ms`, instant spike reaction and
+  gradual recovery) with `ferrum_backend_ewma_seconds` metric and `/_proxy/status` visibility.
+- Budgeted speculative hedged requests (`[hedging]` / `[pools.hedging]`) with fixed or adaptive
+  quantile delays, racing idempotent requests across distinct backends and cancelling slower legs.
+- Autonomous canary gatekeeper (`[routes.shadow]`): sampled non-blocking traffic mirroring,
+  live status/latency drift comparison, automatic self-halting on regression, Prometheus metrics
+  and `POST /_proxy/shadow/reset` admin control.
+
+### Fixed
+
+- Upstream TLS certificates and CA bundles (`[pools.upstream_tls]`) are now fingerprinted on
+  reload so rotated files on disk trigger client pool reconstruction.
+- Conflicting `Content-Length` headers are rejected before replay buffering, and replayable body
+  reads are strictly bounded with `http_body_util::Limited`.
+- `Breaker::admit` resets `probes_inflight` before publishing `HALF_OPEN` state.
+- `config::resolve` now validates `health_check_path` as a URI `PathAndQuery` and bounds
+  `requests_per_second` to `[1e-6, 1e9]` to prevent GCRA nanosecond overflow.
+- Cross-platform `accept()` resource exhaustion errnos for Linux, macOS/BSD and Windows, plus
+  TOML path escaping in TLS integration tests on Windows.
+
 ## 0.2.0
 
 Rewrite of the proxy core into modules, renamed crate `ferrum-edge` (binary `ferrum`).

@@ -138,6 +138,7 @@ with backpressure and gets exactly one attempt.
 | `weighted_round_robin` | the sequence mapped over eligible members' weights; exact over every cycle | one atomic add |
 | `least_connections` | lowest in-flight count divided by weight; the scan starts at a rotating offset so ties (every idle backend) spread out | one atomic add + one load per member |
 | `power_of_two_choices` | two random eligible members, take the less loaded | two loads |
+| `peak_ewma` | two random eligible members, lowest `ewma_latency * (inflight + 1) / weight` | two loads + two EWMA predicts |
 
 Eligible means actively healthy, circuit admits traffic, and not already tried by this request.
 The previous least-connections implementation always returned the first member on ties, so at
@@ -232,7 +233,5 @@ connection pool, which is listed under future work.
 ## Limitations and future work
 
 * No OTLP exporter: spans are identified in the access log and propagated, not exported.
-* No HTTP/3, and no WebSocket over HTTP/2 (RFC 8441); upgrades need an HTTP/1.1 upstream pool.
-* Retries are configured per pool, not per route, and never cover streamed bodies.
-* A custom upstream connection pool (driving the connection from the request task, as Pingora
-  does) is the next large throughput lever.
+* No HTTP/3, and no WebSocket over HTTP/2 (RFC 8441); upgrades need an HTTP/1.1 or `adaptive` upstream pool.
+* Retries and hedging are configured per pool, not per route, and never cover streamed bodies.

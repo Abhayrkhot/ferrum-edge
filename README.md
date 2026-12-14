@@ -1,11 +1,12 @@
 # Ferrum Edge: a high-performance HTTP reverse proxy in Rust
 
 An asynchronous HTTP reverse proxy in Rust (Tokio, hyper 1, rustls). It routes requests to named
-backend pools, balances across healthy backends, opens circuits on failing ones, retries what is
-safe to retry within a budget, sheds overload instead of queueing it, and reloads its
-configuration atomically without dropping requests.
+backend pools over a direct-drive sharded HTTP/1.1 & multiplexed HTTP/2 pool, balances with
+Peak-EWMA and least connections, cuts tail latency with budgeted hedged requests, opens circuits
+on failing backends, mirrors traffic to shadow canary pools with autonomous drift halting, sheds
+overload instead of queueing it, and reloads its configuration atomically without dropping requests.
 
-[![ci](https://github.com/Abhayrkhot/http-reverse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/Abhayrkhot/http-reverse-proxy/actions/workflows/ci.yml)
+[![ci](https://github.com/muratwaktas/http-reverse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/muratwaktas/http-reverse-proxy/actions/workflows/ci.yml)
 
 ## Project summary (STAR)
 
@@ -146,27 +147,37 @@ latency. nginx's `least_conn` ran without a shared `zone`, so it is not compared
 * Unknown keys rejected at every level; `ferrum --check` validates a file
 
 **Resilience**
-* Round robin, weighted round robin, weighted least connections and power of two choices, all
-  lock-free and health-aware
+* Round robin, weighted round robin, weighted least connections, power of two choices and
+  lock-free Peak-EWMA (`ewma_latency * (inflight + 1) / weight`), all health-aware
 * Active health checks (concurrent, per-probe timeout, rise/fall thresholds)
 * Closed/open/half-open circuit breaker with a generation counter (late outcomes from an older
   state are ignored) and exponential cooldown
 * Retries on a different backend with full-jitter backoff, limited to safe cases (connect
   failures for any method; resets, timeouts and 502/503/504 for idempotent methods) and capped
   by a retry budget; small bodies buffered for replay, large ones streamed
+* Budgeted speculative hedged requests (fixed or adaptive quantile delay) racing idempotent
+  requests across distinct backends and cancelling slower legs cleanly
+* Autonomous canary gatekeeper (`[routes.shadow]`): sampled background traffic mirroring with
+  bounded concurrency, live status/latency drift detection and automatic self-halting
 * Global load shedding with `Retry-After`, per-pool concurrency limits with bounded FIFO queues,
   GCRA rate limits by client IP, API key header or route, connection limits, header-read timeout
 
 **Transport**
-* HTTP/1.1 and HTTP/2 downstream (h2c and TLS with ALPN) and upstream (h2c and TLS)
+* Custom direct-drive upstream connection pool built on `hyper::client::conn::{http1, http2}`:
+  16-way thread-sharded LIFO idle HTTP/1.1 ring, lock-free `ArcSwapOption` HTTP/2 multiplexing,
+  and `protocol = "adaptive"` (ALPN `h2`/`http/1.1` negotiation over TLS, automatic HTTP/1.1 for upgrades)
+* HTTP/1.1 and HTTP/2 downstream (h2c and TLS with ALPN) and upstream (h2c, TLS and adaptive)
 * rustls everywhere: downstream TLS with certificate reload and optional client-cert auth,
-  HTTPS upstreams with custom CAs and mutual TLS
+  HTTPS upstreams with custom CAs and mutual TLS (including rotated upstream cert reload)
 * WebSocket-style protocol upgrades, streaming bodies with backpressure, client disconnects
   cancel the upstream request
 
 **Operations**
 * Prometheus metrics: route latency histograms and status classes, backend time-to-headers
-  histograms and outcomes, breaker state, retries, rejections by reason, queue depth, reloads
+  histograms, Peak-EWMA gauges and outcomes, breaker state, retries, hedges and hedge wins,
+  shadow mirror drift and halt gauges, rejections by reason, queue depth, reloads
+* Admin API (`/_proxy/live`, `/_proxy/ready`, `/_proxy/metrics`, `/_proxy/status`,
+  `/_proxy/reload`, `/_proxy/shadow/reset`)
 * W3C trace context propagation; request ids default to the trace id
 * JSON access log written by a dedicated thread, never blocking requests
 * Liveness and draining-aware readiness; two-phase graceful shutdown (stop advertising, then
@@ -247,6 +258,7 @@ src/
   headers.rs    hop-by-hop and forwarding headers
   trace.rs      W3C trace context        accesslog.rs  access-log writer
   metrics.rs    sharded counters         admin.rs      admin endpoints
+  shadow.rs     canary traffic mirroring and autonomous drift gatekeeper
   tls.rs, client.rs, upgrade.rs, body.rs
 bench/          benchmark scripts, tools and raw results
 deploy/         Kubernetes and Prometheus examples
